@@ -1,8 +1,8 @@
 # CRS-Forge — Project Status
 
 **Last Updated:** 2026-12-06  
-**Current Phase:** Phase 4 Complete — Ready for Phase 5 (Operator CLI, Signed Scope Tooling & Red-Team Benchmark Suite)  
-**Verified Tests:** 19/19 C++ GoogleTests + 20/20 Python Pytest Suite
+**Current Phase:** Phase 5 Complete — Full Stack (Phases 0–5) Verified & Operational  
+**Verified Tests:** 19/19 C++ GoogleTests + 23/23 Python Pytest Suite + 6/6 Red-Team Security Benchmark
 
 ---
 
@@ -18,15 +18,14 @@
 - Implemented `PermissionAwareToolRegistry`, `DeterministicReasoningBackend`, six specialist agents (`PlannerAgent` through `SafetyAuditorAgent`), and `MultiAgentOrchestrator`.
 
 ### Phase 4 — Defensive Security Analysis Pipeline (`crs_forge.pipeline`)
-- Implemented `PythonAstSecurityScanner` (`ast.NodeVisitor`), `MultiLanguageStaticScanner`, offline `DependencyAuditor` (`requirements.txt` CVE/CWE auditing), `SafePatchSandbox` (atomic unified-diff application + SHA-256 verified rollback), Guard-mediated tools (`scan_ast_and_static`, `audit_dependencies`, `apply_verified_patch`), and `POST /api/v1/campaigns/run`.
+- Implemented `PythonAstSecurityScanner`, `MultiLanguageStaticScanner`, offline `DependencyAuditor`, `SafePatchSandbox` (atomic unified-diff application + SHA-256 rollback), Guard-mediated pipeline tools, and `POST /api/v1/campaigns/run`.
+
+### Phase 5 — Operator CLI, Signed Scope Tooling & Red-Team Security Benchmark (`crs_forge.cli`)
+- Implemented `crs-forge` console CLI (`keygen`, `sign-scope`, `verify-scope`, `verify-audit`, `run-campaign`, `redteam-bench`) and automated 6-vector adversarial red-team benchmark suite.
 
 ---
 
-## 2. Test Results
+## 2. Verification Summary
 - **C++ GoogleTest Suite (`ctest --test-dir cpp\build -C Release`):** `19/19` passed.
-- **Python Pytest Suite (`pytest python\tests`):** `20/20` passed (`4` FFI bridge + `5` API/contracts + `3` tool registry + `3` multi-agent orchestrator + `5` defensive pipeline tests).
-
----
-
-## 3. Next Implementation Step
-- Begin **Phase 5 — Operator CLI, Signed Scope Tooling & Security Red-Team Benchmark Suite**.
+- **Python Pytest Suite (`pytest python\tests`):** `23/23` passed.
+- **Red-Team Security Benchmark (`crs-forge redteam-bench`):** `6/6` attacks blocked fail-closed with intact SHA-256 audit chain.

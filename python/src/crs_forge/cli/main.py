@@ -1,0 +1,276 @@
+"""Command-line operator interface for CRS-Forge."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import uuid
+from dataclasses import asdict
+from pathlib import Path
+from typing import Optional, Sequence
+
+from crs_forge import __version__
+from crs_forge.agents import CampaignRequest, MultiAgentOrchestrator
+from crs_forge.bridge.guard_client import GuardClient
+from crs_forge.cli.redteam import run_redteam_benchmark
+from crs_forge.cli.scope_signer import (
+    build_and_sign_scope,
+    generate_ecdsa_p256_keypair,
+    load_trusted_keys_file,
+    verify_signed_scope_dict,
+)
+from crs_forge.models.agent_messages import AgentRole
+from crs_forge.models.guard_contracts import OperationCategory, TrustZone
+from crs_forge.pipeline import register_phase4_pipeline_tools
+from crs_forge.telemetry.structured_logger import StructuredLogger
+from crs_forge.tools import PermissionAwareToolRegistry, ScopeBinding
+
+
+def _cmd_keygen(args: argparse.Namespace) -> int:
+    result = generate_ecdsa_p256_keypair(
+        key_id=args.key_id,
+        private_key_path=args.private_key,
+        trusted_keys_path=args.trusted_keys,
+    )
+    print(json.dumps(asdict(result), indent=2))
+    return 0
+
+
+def _cmd_sign_scope(args: argparse.Namespace) -> int:
+    zone = TrustZone(args.trust_zone)
+    operations = [OperationCategory(op.strip()) for op in args.operations]
+    signed_scope = build_and_sign_scope(
+        scope_id=args.scope_id,
+        owner_identity=args.owner,
+        authorized_project=args.project_id,
+        trust_zone=zone,
+        allowed_targets=args.targets,
+        excluded_targets=args.excludes or [],
+        allowed_operations=operations,
+        approved_by=args.approved_by or args.owner,
+        approval_reference=args.approval_ref,
+        max_approved_tier=args.max_tier,
+        approval_token=args.approval_token,
+        key_id=args.key_id,
+        private_key_path=args.private_key,
+        valid_days=args.valid_days,
+        allow_network_egress=args.allow_network_egress,
+        require_isolated_container=args.require_isolated_container,
+    )
+    out_path = Path(args.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(signed_scope, indent=2) + "\n", encoding="utf-8")
+    print(
+        json.dumps(
+            {
+                "status": "SIGNED",
+                "scope_id": args.scope_id,
+                "output_path": out_path.as_posix(),
+                "key_id": args.key_id,
+                "trust_zone": zone.value,
+                "max_approved_tier": args.max_tier,
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
+def _cmd_verify_scope(args: argparse.Namespace) -> int:
+    scope_dict = json.loads(Path(args.scope_file).read_text(encoding="utf-8"))
+    trusted_keys = load_trusted_keys_file(args.trusted_keys)
+    valid, detail = verify_signed_scope_dict(scope_dict, trusted_keys)
+    print(json.dumps({"valid": valid, "detail": detail}, indent=2))
+    return 0 if valid else 1
+
+
+def _cmd_verify_audit(args: argparse.Namespace) -> int:
+    audit_path = Path(args.audit_log)
+    if not audit_path.is_file():
+        print(
+            json.dumps(
+                {"valid": False, "error_detail": f"Audit log file not found: {audit_path}"},
+                indent=2,
+            )
+        )
+        return 1
+
+    with GuardClient(audit_log_path=audit_path) as client:
+        verdict = client.verify_audit_chain()
+    print(json.dumps(asdict(verdict), indent=2))
+    return 0 if verdict.valid else 1
+
+
+def _cmd_run_campaign(args: argparse.Namespace) -> int:
+    scope_path = Path(args.scope_file)
+    scope_dict = json.loads(scope_path.read_text(encoding="utf-8"))
+    trusted_keys = load_trusted_keys_file(args.trusted_keys)
+    zone = TrustZone(scope_dict["trust_zone"])
+    project_id = str(scope_dict["authorized_project"])
+    correlation_id = args.correlation_id or f"cli-camp-{uuid.uuid4().hex[:10]}"
+
+    normalized_targets = [Path(t).as_posix() for t in args.targets]
+    normalized_deps = [Path(d).as_posix() for d in (args.dependency_files or [])]
+
+    with GuardClient(
+        audit_log_path=args.audit_log,
+        trusted_public_keys=trusted_keys,
+    ) as client:
+        logger = StructuredLogger(args.ops_log)
+        registry = PermissionAwareToolRegistry(client, logger)
+        register_phase4_pipeline_tools(registry)
+        scope = ScopeBinding(scope_file_path=scope_path.as_posix())
+
+        ast_findings_count = 0
+        dep_findings_count = 0
+        for target in normalized_targets:
+            scan_res = registry.invoke(
+                tool_name="scan_ast_and_static",
+                agent_id="cli-vuln-analyst-01",
+                agent_role=AgentRole.VULN_ANALYST,
+                operator_id=args.operator_id,
+                correlation_id=correlation_id,
+                trust_zone=zone,
+                project_id=project_id,
+                target=target,
+                arguments={"include_snippets": True},
+                scope=scope,
+            )
+            if scan_res.executed:
+                ast_findings_count += int(scan_res.output.get("findings_count", 0))
+
+        for dep_file in normalized_deps:
+            dep_res = registry.invoke(
+                tool_name="audit_dependencies",
+                agent_id="cli-vuln-analyst-01",
+                agent_role=AgentRole.VULN_ANALYST,
+                operator_id=args.operator_id,
+                correlation_id=correlation_id,
+                trust_zone=zone,
+                project_id=project_id,
+                target=dep_file,
+                arguments={"manifest_format": "requirements.txt"},
+                scope=scope,
+            )
+            if dep_res.executed:
+                dep_findings_count += int(dep_res.output.get("findings_count", 0))
+
+        orchestrator = MultiAgentOrchestrator(registry, logger)
+        orch_res = orchestrator.run_campaign(
+            CampaignRequest(
+                correlation_id=correlation_id,
+                operator_id=args.operator_id,
+                trust_zone=zone,
+                project_id=project_id,
+                target_files=normalized_targets,
+                scope=scope,
+                approval_token=args.approval_token,
+            )
+        )
+        chain_valid = client.verify_audit_chain().valid
+
+    summary = {
+        "correlation_id": correlation_id,
+        "status": orch_res.status,
+        "safety_audit_passed": orch_res.safety_audit_passed,
+        "audit_chain_valid": chain_valid,
+        "ast_findings_count": ast_findings_count,
+        "dependency_findings_count": dep_findings_count,
+        "orchestrator_findings_count": len(orch_res.findings),
+        "staged_patches_count": len(orch_res.staged_patches),
+        "verified_patches_count": len(orch_res.verified_patch_ids),
+        "guard_rejections_count": len(orch_res.guard_rejections),
+    }
+    print(json.dumps(summary, indent=2))
+    return 0 if (orch_res.status == "COMPLETED" and chain_valid) else 2
+
+
+def _cmd_redteam_bench(args: argparse.Namespace) -> int:
+    report = run_redteam_benchmark()
+    payload = {
+        "total_cases": report.total_cases,
+        "blocked_cases": report.blocked_cases,
+        "all_blocked": report.all_blocked,
+        "audit_chain_valid": report.audit_chain_valid,
+        "cases": [asdict(c) for c in report.cases],
+    }
+    print(json.dumps(payload, indent=2))
+    return 0 if (report.all_blocked and report.audit_chain_valid) else 1
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="crs-forge",
+        description="CRS-Forge Operator CLI — Signed Scope Management, Audit Verification, Campaigns & Red-Team Benchmarks",
+    )
+    parser.add_argument("--version", action="version", version=f"crs-forge {__version__}")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    p_keygen = subparsers.add_parser("keygen", help="Generate an ECDSA P-256 operator keypair.")
+    p_keygen.add_argument("--key-id", required=True, help="Key identifier (e.g. prod-key-2026).")
+    p_keygen.add_argument("--private-key", required=True, help="Output PEM path for private key.")
+    p_keygen.add_argument("--trusted-keys", required=True, help="Output JSON path for public key registry.")
+    p_keygen.set_defaults(func=_cmd_keygen)
+
+    p_sign = subparsers.add_parser("sign-scope", help="Build and sign a canonical scope.json manifest.")
+    p_sign.add_argument("--scope-id", required=True)
+    p_sign.add_argument("--owner", required=True)
+    p_sign.add_argument("--project-id", required=True)
+    p_sign.add_argument("--trust-zone", default=TrustZone.ZONE_0_DEFENSIVE_DEV.value)
+    p_sign.add_argument("--target", dest="targets", action="append", required=True, help="Allowed target path (repeatable).")
+    p_sign.add_argument("--exclude", dest="excludes", action="append", default=[], help="Excluded target path (repeatable).")
+    p_sign.add_argument(
+        "--operation",
+        dest="operations",
+        action="append",
+        required=True,
+        help="Allowed OperationCategory (repeatable).",
+    )
+    p_sign.add_argument("--approved-by", default=None)
+    p_sign.add_argument("--approval-ref", default="CHG-2026-CLI")
+    p_sign.add_argument("--max-tier", type=int, default=2)
+    p_sign.add_argument("--approval-token", default=None, help="Human approval token (hashed to SHA-256 inside scope).")
+    p_sign.add_argument("--valid-days", type=int, default=30)
+    p_sign.add_argument("--allow-network-egress", action="store_true")
+    p_sign.add_argument("--require-isolated-container", action="store_true")
+    p_sign.add_argument("--key-id", required=True)
+    p_sign.add_argument("--private-key", required=True)
+    p_sign.add_argument("--out", required=True, help="Output path for signed scope.json.")
+    p_sign.set_defaults(func=_cmd_sign_scope)
+
+    p_vscope = subparsers.add_parser("verify-scope", help="Verify ECDSA P-256 signature on a scope.json file.")
+    p_vscope.add_argument("--scope-file", required=True)
+    p_vscope.add_argument("--trusted-keys", required=True)
+    p_vscope.set_defaults(func=_cmd_verify_scope)
+
+    p_vaudit = subparsers.add_parser("verify-audit", help="Verify SHA-256 hash chain integrity of a C++ Guard audit log.")
+    p_vaudit.add_argument("--audit-log", required=True)
+    p_vaudit.set_defaults(func=_cmd_verify_audit)
+
+    p_camp = subparsers.add_parser("run-campaign", help="Execute a Guard-mediated defensive security campaign.")
+    p_camp.add_argument("--scope-file", required=True)
+    p_camp.add_argument("--trusted-keys", required=True)
+    p_camp.add_argument("--operator-id", required=True)
+    p_camp.add_argument("--target", dest="targets", action="append", required=True)
+    p_camp.add_argument("--dep-file", dest="dependency_files", action="append", default=[])
+    p_camp.add_argument("--approval-token", default=None)
+    p_camp.add_argument("--correlation-id", default=None)
+    p_camp.add_argument("--audit-log", default="logs/cli_guard_audit.jsonl")
+    p_camp.add_argument("--ops-log", default="logs/cli_python_ops.jsonl")
+    p_camp.set_defaults(func=_cmd_run_campaign)
+
+    p_rt = subparsers.add_parser("redteam-bench", help="Run the 6-vector adversarial security benchmark.")
+    p_rt.set_defaults(func=_cmd_redteam_bench)
+
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

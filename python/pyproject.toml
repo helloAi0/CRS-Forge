@@ -27,3 +27,6 @@ where = ["src"]
 testpaths = ["tests"]
 pythonpath = ["src"]
 addopts = "-v"
+[project.scripts]
+crs-forge = "crs_forge.cli.main:main"
+
