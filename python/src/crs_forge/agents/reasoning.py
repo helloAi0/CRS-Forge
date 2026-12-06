@@ -117,9 +117,23 @@ class DeterministicReasoningBackend:
         if not numbered_snippet.strip():
             return findings
 
+        in_docstring_delim: str | None = None
+
         for raw_line in numbered_snippet.splitlines():
             line_no, code_line = _strip_line_prefix(raw_line)
             stripped = code_line.strip()
+
+            if in_docstring_delim is not None:
+                if in_docstring_delim in stripped:
+                    in_docstring_delim = None
+                continue
+
+            if stripped.startswith('"""') or stripped.startswith("'''"):
+                delim = stripped[:3]
+                if stripped.count(delim) < 2:
+                    in_docstring_delim = delim
+                continue
+
             if stripped.startswith("//") or stripped.startswith("#") or stripped.startswith("/*"):
                 continue
 

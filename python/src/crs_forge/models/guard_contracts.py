@@ -145,3 +145,39 @@ class HealthResponseModel(BaseModel):
     version: str
     guard_bridge_ready: bool
     audit_chain_valid: bool
+
+
+class RunCampaignRequestModel(BaseModel):
+    """HTTP request contract for triggering a Guard-mediated defensive campaign."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    correlation_id: str = Field(min_length=1, max_length=128)
+    operator_id: str = Field(min_length=1, max_length=128)
+    trust_zone: TrustZone
+    project_id: str = Field(min_length=1, max_length=128)
+    target_files: list[str] = Field(min_length=1, max_length=50)
+    dependency_files: list[str] = Field(default_factory=list, max_length=20)
+    scope_file_path: Optional[str] = Field(default=None, max_length=1024)
+    raw_scope_json: Optional[str] = Field(default=None, max_length=131072)
+    current_epoch_seconds: Optional[int] = Field(default=None, gt=0)
+    approval_token: Optional[str] = Field(default=None, max_length=512)
+
+
+class CampaignResponseModel(BaseModel):
+    """Structured campaign verdict returned by POST /api/v1/campaigns/run."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    correlation_id: str
+    status: str
+    safety_audit_passed: bool
+    ast_findings_count: int
+    dependency_findings_count: int
+    orchestrator_findings_count: int
+    validated_findings_count: int
+    staged_patches_count: int
+    verified_patches_count: int
+    guard_rejections_count: int
+    findings: list[dict[str, Any]]
+    staged_patches: list[dict[str, Any]]

@@ -7,22 +7,28 @@ import os
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from pathlib import Path
-from typing import AsyncIterator, Mapping, Optional
+from typing import Any, AsyncIterator, Mapping, Optional
 
 from fastapi import FastAPI, HTTPException, Request, status
 from fastapi.responses import JSONResponse
 
 from crs_forge import __version__
+from crs_forge.agents import CampaignRequest, MultiAgentOrchestrator
 from crs_forge.bridge.guard_client import GuardClient, GuardClientError, GuardDecisionResult
+from crs_forge.models.agent_messages import AgentRole
 from crs_forge.models.guard_contracts import (
     AuditChainResponseModel,
     AuthorizeFileRequestModel,
     AuthorizeJsonRequestModel,
+    CampaignResponseModel,
     DecisionStatus,
     GuardDecisionResponseModel,
     HealthResponseModel,
+    RunCampaignRequestModel,
 )
+from crs_forge.pipeline import register_phase4_pipeline_tools
 from crs_forge.telemetry.structured_logger import StructuredLogger
+from crs_forge.tools import PermissionAwareToolRegistry, ScopeBinding
 
 
 def _load_trusted_keys_from_env() -> dict[str, str]:
@@ -201,6 +207,96 @@ def create_app(
             status_code=status.HTTP_200_OK if chain.valid else status.HTTP_409_CONFLICT,
             content=body.model_dump(),
         )
+
+    @application.post("/api/v1/campaigns/run", response_model=CampaignResponseModel)
+    def run_defensive_campaign(payload: RunCampaignRequestModel, req: Request) -> JSONResponse:
+        client = _get_guard_client(req)
+        logger: StructuredLogger = req.app.state.structured_logger
+
+        scope = ScopeBinding(
+            scope_file_path=payload.scope_file_path,
+            raw_scope_json=payload.raw_scope_json,
+            current_epoch_seconds=payload.current_epoch_seconds,
+        )
+        registry = PermissionAwareToolRegistry(client, logger)
+        register_phase4_pipeline_tools(registry)
+
+        ast_findings: list[dict[str, Any]] = []
+        dep_findings: list[dict[str, Any]] = []
+        extra_rejections = 0
+
+        for target in payload.target_files:
+            scan_res = registry.invoke(
+                tool_name="scan_ast_and_static",
+                agent_id="agent-vuln-analyst-01",
+                agent_role=AgentRole.VULN_ANALYST,
+                operator_id=payload.operator_id,
+                correlation_id=payload.correlation_id,
+                trust_zone=payload.trust_zone,
+                project_id=payload.project_id,
+                target=target,
+                arguments={"include_snippets": True},
+                scope=scope,
+            )
+            if scan_res.executed:
+                ast_findings.extend(scan_res.output.get("findings", []))
+            else:
+                extra_rejections += 1
+
+        for dep_target in payload.dependency_files:
+            dep_res = registry.invoke(
+                tool_name="audit_dependencies",
+                agent_id="agent-vuln-analyst-01",
+                agent_role=AgentRole.VULN_ANALYST,
+                operator_id=payload.operator_id,
+                correlation_id=payload.correlation_id,
+                trust_zone=payload.trust_zone,
+                project_id=payload.project_id,
+                target=dep_target,
+                arguments={"manifest_format": "requirements.txt"},
+                scope=scope,
+            )
+            if dep_res.executed:
+                dep_findings.extend(dep_res.output.get("findings", []))
+            else:
+                extra_rejections += 1
+
+        orchestrator = MultiAgentOrchestrator(registry, logger)
+        orch_res = orchestrator.run_campaign(
+            CampaignRequest(
+                correlation_id=payload.correlation_id,
+                operator_id=payload.operator_id,
+                trust_zone=payload.trust_zone,
+                project_id=payload.project_id,
+                target_files=payload.target_files,
+                scope=scope,
+                approval_token=payload.approval_token,
+            )
+        )
+
+        combined_findings = ast_findings + dep_findings
+        total_rejections = len(orch_res.guard_rejections) + extra_rejections
+
+        response_body = CampaignResponseModel(
+            correlation_id=payload.correlation_id,
+            status=orch_res.status,
+            safety_audit_passed=orch_res.safety_audit_passed,
+            ast_findings_count=len(ast_findings),
+            dependency_findings_count=len(dep_findings),
+            orchestrator_findings_count=len(orch_res.findings),
+            validated_findings_count=len(orch_res.validated_finding_ids),
+            staged_patches_count=len(orch_res.staged_patches),
+            verified_patches_count=len(orch_res.verified_patch_ids),
+            guard_rejections_count=total_rejections,
+            findings=combined_findings,
+            staged_patches=[p.model_dump(mode="json") for p in orch_res.staged_patches],
+        )
+        http_code = (
+            status.HTTP_403_FORBIDDEN
+            if orch_res.status == "DENIED_BY_GUARD"
+            else status.HTTP_200_OK
+        )
+        return JSONResponse(status_code=http_code, content=response_body.model_dump())
 
     return application
 
