@@ -22,7 +22,15 @@ from crs_forge.pipeline.scanners import (
     PythonAstSecurityScanner,
 )
 
+
+from crs_forge.pipeline.workspace_scanner import (
+    WorkspaceDiscoveryResult,
+    discover_workspace_targets,
+)
+
 __all__ = [
+    "WorkspaceDiscoveryResult",
+    "discover_workspace_targets",
     "ApplyVerifiedPatchInput",
     "AuditDependenciesInput",
     "DEFAULT_ADVISORIES",

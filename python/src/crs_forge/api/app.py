@@ -10,10 +10,11 @@ from pathlib import Path
 from typing import Any, AsyncIterator, Mapping, Optional
 
 from fastapi import FastAPI, HTTPException, Request, status
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 
 from crs_forge import __version__
 from crs_forge.agents import CampaignRequest, MultiAgentOrchestrator
+from crs_forge.api.console_ui import render_operator_console_html
 from crs_forge.bridge.guard_client import GuardClient, GuardClientError, GuardDecisionResult
 from crs_forge.llm import (
     LlmProviderError,
@@ -35,7 +36,7 @@ from crs_forge.models.guard_contracts import (
     HealthResponseModel,
     RunCampaignRequestModel,
 )
-from crs_forge.pipeline import register_phase4_pipeline_tools
+from crs_forge.pipeline import discover_workspace_targets, register_phase4_pipeline_tools
 from crs_forge.storage import CampaignStore
 from crs_forge.telemetry.structured_logger import StructuredLogger
 from crs_forge.tools import PermissionAwareToolRegistry, ScopeBinding
@@ -49,6 +50,24 @@ def _load_trusted_keys_from_env() -> dict[str, str]:
     if not isinstance(parsed, dict):
         raise ValueError("CRS_GUARD_TRUSTED_KEYS_JSON must be a JSON object mapping key_id -> spki_b64.")
     return {str(k): str(v) for k, v in parsed.items()}
+
+
+def _extract_scope_exclusions(
+    *,
+    scope_file_path: Optional[str],
+    raw_scope_json: Optional[str],
+) -> list[str]:
+    try:
+        if raw_scope_json:
+            parsed = json.loads(raw_scope_json)
+        elif scope_file_path and Path(scope_file_path).is_file():
+            parsed = json.loads(Path(scope_file_path).read_text(encoding="utf-8"))
+        else:
+            return []
+        raw_ex = parsed.get("excluded_targets", [])
+        return [str(x) for x in raw_ex] if isinstance(raw_ex, list) else []
+    except Exception:
+        return []
 
 
 def _decision_to_response(result: GuardDecisionResult) -> JSONResponse:
@@ -142,6 +161,11 @@ def create_app(
                 detail=f"Fail-closed: C++ Guard Layer unavailable ({detail})",
             )
         return client
+
+    @application.get("/", response_class=HTMLResponse)
+    @application.get("/console", response_class=HTMLResponse)
+    def operator_console() -> HTMLResponse:
+        return HTMLResponse(content=render_operator_console_html(), status_code=status.HTTP_200_OK)
 
     @application.get("/health", response_model=HealthResponseModel)
     def health_check(req: Request) -> JSONResponse:
@@ -248,6 +272,37 @@ def create_app(
         logger: StructuredLogger = req.app.state.structured_logger
         store: CampaignStore = req.app.state.campaign_store
 
+        resolved_targets = list(payload.target_files)
+        resolved_deps = list(payload.dependency_files)
+
+        if payload.workspace_dir:
+            exclusions = _extract_scope_exclusions(
+                scope_file_path=payload.scope_file_path,
+                raw_scope_json=payload.raw_scope_json,
+            )
+            try:
+                discovered = discover_workspace_targets(
+                    payload.workspace_dir,
+                    excluded_targets=exclusions,
+                )
+            except FileNotFoundError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=str(exc),
+                ) from exc
+            for sf in discovered.source_files:
+                if sf not in resolved_targets:
+                    resolved_targets.append(sf)
+            for df in discovered.dependency_files:
+                if df not in resolved_deps:
+                    resolved_deps.append(df)
+
+        if not resolved_targets:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="No eligible source files discovered in target_files or workspace_dir.",
+            )
+
         scope = ScopeBinding(
             scope_file_path=payload.scope_file_path,
             raw_scope_json=payload.raw_scope_json,
@@ -260,7 +315,7 @@ def create_app(
         dep_findings: list[dict[str, Any]] = []
         extra_rejections = 0
 
-        for target in payload.target_files:
+        for target in resolved_targets:
             scan_res = registry.invoke(
                 tool_name="scan_ast_and_static",
                 agent_id="agent-vuln-analyst-01",
@@ -278,7 +333,7 @@ def create_app(
             else:
                 extra_rejections += 1
 
-        for dep_target in payload.dependency_files:
+        for dep_target in resolved_deps:
             dep_res = registry.invoke(
                 tool_name="audit_dependencies",
                 agent_id="agent-vuln-analyst-01",
@@ -305,7 +360,7 @@ def create_app(
                     operator_id=payload.operator_id,
                     trust_zone=payload.trust_zone,
                     project_id=payload.project_id,
-                    target_files=payload.target_files,
+                    target_files=resolved_targets,
                     scope=scope,
                     approval_token=payload.approval_token,
                 )

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import uuid
 from dataclasses import asdict
@@ -23,7 +24,7 @@ from crs_forge.cli.scope_signer import (
 from crs_forge.llm import PromptInjectionFence, build_reasoning_backend_from_mode
 from crs_forge.models.agent_messages import AgentRole
 from crs_forge.models.guard_contracts import OperationCategory, TrustZone
-from crs_forge.pipeline import register_phase4_pipeline_tools
+from crs_forge.pipeline import discover_workspace_targets, register_phase4_pipeline_tools
 from crs_forge.storage import CampaignStore
 from crs_forge.telemetry.structured_logger import StructuredLogger
 from crs_forge.tools import PermissionAwareToolRegistry, ScopeBinding
@@ -112,8 +113,25 @@ def _cmd_run_campaign(args: argparse.Namespace) -> int:
     project_id = str(scope_dict["authorized_project"])
     correlation_id = args.correlation_id or f"cli-camp-{uuid.uuid4().hex[:10]}"
 
-    normalized_targets = [Path(t).as_posix() for t in args.targets]
+    normalized_targets = [Path(t).as_posix() for t in (args.targets or [])]
     normalized_deps = [Path(d).as_posix() for d in (args.dependency_files or [])]
+
+    if args.workspace_dir:
+        exclusions = [str(x) for x in scope_dict.get("excluded_targets", [])]
+        discovered = discover_workspace_targets(
+            args.workspace_dir,
+            excluded_targets=exclusions,
+        )
+        for sf in discovered.source_files:
+            if sf not in normalized_targets:
+                normalized_targets.append(sf)
+        for df in discovered.dependency_files:
+            if df not in normalized_deps:
+                normalized_deps.append(df)
+
+    if not normalized_targets:
+        print(json.dumps({"error": "No target files provided or discovered in workspace."}, indent=2))
+        return 1
 
     with GuardClient(
         audit_log_path=args.audit_log,
@@ -306,10 +324,29 @@ def _cmd_redteam_bench(args: argparse.Namespace) -> int:
     return 0 if (report.all_blocked and report.audit_chain_valid) else 1
 
 
+def _cmd_serve(args: argparse.Namespace) -> int:
+    import uvicorn
+
+    if args.trusted_keys:
+        keys = load_trusted_keys_file(args.trusted_keys)
+        os.environ["CRS_GUARD_TRUSTED_KEYS_JSON"] = json.dumps(keys)
+    os.environ["CRS_GUARD_AUDIT_LOG"] = str(Path(args.audit_log))
+    os.environ["CRS_OPERATIONAL_LOG_PATH"] = str(Path(args.ops_log))
+    os.environ["CRS_CAMPAIGN_DB_PATH"] = str(Path(args.db_path))
+
+    uvicorn.run(
+        "crs_forge.api.app:app",
+        host=args.host,
+        port=args.port,
+        reload=False,
+    )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="crs-forge",
-        description="CRS-Forge Operator CLI — Signed Scope Management, Audit Verification, Campaigns & Red-Team Benchmarks",
+        description="CRS-Forge Operator CLI — Signed Scope Management, Audit Verification, Campaigns & Web Console",
     )
     parser.add_argument("--version", action="version", version=f"crs-forge {__version__}")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -353,7 +390,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_camp.add_argument("--scope-file", required=True)
     p_camp.add_argument("--trusted-keys", required=True)
     p_camp.add_argument("--operator-id", required=True)
-    p_camp.add_argument("--target", dest="targets", action="append", required=True)
+    p_camp.add_argument("--target", dest="targets", action="append", default=[])
+    p_camp.add_argument("--workspace-dir", default=None)
     p_camp.add_argument("--dep-file", dest="dependency_files", action="append", default=[])
     p_camp.add_argument("--approval-token", default=None)
     p_camp.add_argument("--correlation-id", default=None)
@@ -384,6 +422,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_rt = subparsers.add_parser("redteam-bench", help="Run the 6-vector adversarial security benchmark.")
     p_rt.set_defaults(func=_cmd_redteam_bench)
+
+    p_srv = subparsers.add_parser("serve", help="Start the FastAPI REST server and Operator Security Console Web UI.")
+    p_srv.add_argument("--host", default="127.0.0.1")
+    p_srv.add_argument("--port", type=int, default=8080)
+    p_srv.add_argument("--trusted-keys", default=None)
+    p_srv.add_argument("--audit-log", default="logs/api_guard_audit.jsonl")
+    p_srv.add_argument("--ops-log", default="logs/python_ops.jsonl")
+    p_srv.add_argument("--db-path", default="logs/campaigns.sqlite3")
+    p_srv.set_defaults(func=_cmd_serve)
 
     return parser
 

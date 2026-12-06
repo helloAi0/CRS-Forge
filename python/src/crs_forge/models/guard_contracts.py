@@ -5,7 +5,7 @@ from __future__ import annotations
 from enum import Enum
 from typing import Any, Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class TrustZone(str, Enum):
@@ -164,13 +164,20 @@ class RunCampaignRequestModel(BaseModel):
     operator_id: str = Field(min_length=1, max_length=128)
     trust_zone: TrustZone
     project_id: str = Field(min_length=1, max_length=128)
-    target_files: list[str] = Field(min_length=1, max_length=50)
-    dependency_files: list[str] = Field(default_factory=list, max_length=20)
+    target_files: list[str] = Field(default_factory=list, max_length=200)
+    dependency_files: list[str] = Field(default_factory=list, max_length=50)
+    workspace_dir: Optional[str] = Field(default=None, max_length=1024)
     scope_file_path: Optional[str] = Field(default=None, max_length=1024)
     raw_scope_json: Optional[str] = Field(default=None, max_length=131072)
     current_epoch_seconds: Optional[int] = Field(default=None, gt=0)
     approval_token: Optional[str] = Field(default=None, max_length=512)
     reasoning_mode: ReasoningMode = Field(default=ReasoningMode.DETERMINISTIC)
+
+    @model_validator(mode="after")
+    def _ensure_targets_or_workspace(self) -> "RunCampaignRequestModel":
+        if not self.target_files and not self.workspace_dir:
+            raise ValueError("Either target_files or workspace_dir must be provided.")
+        return self
 
 
 class CampaignResponseModel(BaseModel):
