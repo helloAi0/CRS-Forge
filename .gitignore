@@ -1,0 +1,45 @@
+# Build & CMake artifacts
+build/
+cpp/build/
+out/
+*.exe
+*.dll
+*.lib
+*.obj
+*.pdb
+*.ilk
+*.exp
+
+# IDE & Editor settings
+.vs/
+.vscode/
+*.user
+*.suo
+
+# Python environments & caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.egg-info/
+dist/
+
+# Secrets, Cryptographic Keys & Runtime Operator Files (NEVER COMMIT)
+.env
+.env.*
+*.pem
+*.key
+*.pfx
+*.p12
+scopes/active/*
+!scopes/active/.gitkeep
+logs/
+*.log
+*.jsonl
+
+# Local Databases & Temporary Benchmark Artifacts
+*.db
+*.sqlite
+*.sqlite3

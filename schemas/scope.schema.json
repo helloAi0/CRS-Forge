@@ -1,0 +1,120 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://crs-forge.local/schemas/scope.schema.json",
+  "title": "CRS-Forge Authorization Scope Document",
+  "description": "Cryptographically signed authorization boundary governing all CRS-Forge agent operations.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "scope_id",
+    "owner_identity",
+    "authorized_project",
+    "trust_zone",
+    "allowed_targets",
+    "excluded_targets",
+    "allowed_operations",
+    "valid_from_utc",
+    "valid_until_utc",
+    "human_approval",
+    "constraints",
+    "signature"
+  ],
+  "properties": {
+    "schema_version": { "type": "string", "const": "1.0.0" },
+    "scope_id": { "type": "string", "pattern": "^scope-[a-zA-Z0-9_-]{8,64}$" },
+    "owner_identity": { "type": "string", "minLength": 3, "maxLength": 128 },
+    "authorized_project": { "type": "string", "pattern": "^[a-zA-Z0-9._-]{2,64}$" },
+    "trust_zone": {
+      "type": "string",
+      "enum": [
+        "ZONE_0_DEFENSIVE_DEV",
+        "ZONE_1_ISOLATED_LAB",
+        "ZONE_2_AUTHORIZED_ASSESSMENT",
+        "ZONE_3_RESEARCH_ANALYSIS"
+      ]
+    },
+    "allowed_targets": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": { "type": "string", "minLength": 1, "maxLength": 512 }
+    },
+    "excluded_targets": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": { "type": "string", "minLength": 1, "maxLength": 512 }
+    },
+    "allowed_operations": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "enum": [
+          "STATIC_ANALYSIS",
+          "DEPENDENCY_AUDIT",
+          "CODE_REVIEW",
+          "SAFE_VALIDATION_TEST",
+          "PATCH_GENERATION",
+          "REGRESSION_TEST",
+          "LAB_EXERCISE",
+          "RESEARCH_QUERY"
+        ]
+      }
+    },
+    "valid_from_utc": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+    },
+    "valid_until_utc": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+    },
+    "human_approval": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "approved_by",
+        "approval_reference",
+        "approved_at_utc",
+        "max_approved_tier",
+        "approval_token_sha256"
+      ],
+      "properties": {
+        "approved_by": { "type": "string", "minLength": 3, "maxLength": 128 },
+        "approval_reference": { "type": "string", "minLength": 3, "maxLength": 128 },
+        "approved_at_utc": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+        },
+        "max_approved_tier": { "type": "integer", "minimum": 0, "maximum": 3 },
+        "approval_token_sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" }
+      }
+    },
+    "constraints": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "max_requests_per_minute",
+        "allow_network_egress",
+        "require_isolated_container"
+      ],
+      "properties": {
+        "max_requests_per_minute": { "type": "integer", "minimum": 1, "maximum": 600 },
+        "allow_network_egress": { "type": "boolean" },
+        "require_isolated_container": { "type": "boolean" }
+      }
+    },
+    "signature": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["algorithm", "key_id", "signature_base64"],
+      "properties": {
+        "algorithm": { "type": "string", "const": "ECDSA_P256_SHA256" },
+        "key_id": { "type": "string", "pattern": "^[a-zA-Z0-9._-]{4,64}$" },
+        "signature_base64": { "type": "string", "minLength": 32, "maxLength": 512 }
+      }
+    }
+  }
+}

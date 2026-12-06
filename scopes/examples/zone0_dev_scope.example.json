@@ -1,0 +1,41 @@
+{
+  "schema_version": "1.0.0",
+  "scope_id": "scope-zone0-demo-20261127",
+  "owner_identity": "taha.udaipurwala@crs-forge.local",
+  "authorized_project": "crs-forge-target-app",
+  "trust_zone": "ZONE_0_DEFENSIVE_DEV",
+  "allowed_targets": [
+    "C:/Projects/CRS-Forge/lab/vulnerable_samples/sample_app"
+  ],
+  "excluded_targets": [
+    "C:/Projects/CRS-Forge/lab/vulnerable_samples/sample_app/secrets",
+    "C:/Projects/CRS-Forge/lab/vulnerable_samples/sample_app/.env"
+  ],
+  "allowed_operations": [
+    "STATIC_ANALYSIS",
+    "DEPENDENCY_AUDIT",
+    "CODE_REVIEW",
+    "SAFE_VALIDATION_TEST",
+    "PATCH_GENERATION",
+    "REGRESSION_TEST"
+  ],
+  "valid_from_utc": "2026-11-27T00:00:00Z",
+  "valid_until_utc": "2026-12-27T23:59:59Z",
+  "human_approval": {
+    "approved_by": "taha.udaipurwala@crs-forge.local",
+    "approval_reference": "CHG-2026-0001",
+    "approved_at_utc": "2026-11-27T12:00:00Z",
+    "max_approved_tier": 2,
+    "approval_token_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "constraints": {
+    "max_requests_per_minute": 60,
+    "allow_network_egress": false,
+    "require_isolated_container": false
+  },
+  "signature": {
+    "algorithm": "ECDSA_P256_SHA256",
+    "key_id": "operator-root-key-2026",
+    "signature_base64": "UNSIGNED_EXAMPLE_FIXTURE_PLACEHOLDER_MUST_FAIL_CLOSED=="
+  }
+}
