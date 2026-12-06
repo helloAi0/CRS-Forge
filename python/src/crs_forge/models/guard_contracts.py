@@ -52,6 +52,14 @@ class ApprovalTier(str, Enum):
     TIER_4_PROHIBITED = "TIER_4_PROHIBITED"
 
 
+class ReasoningMode(str, Enum):
+    """Supported reasoning backends for vulnerability analysis and patch synthesis."""
+
+    DETERMINISTIC = "deterministic"
+    LLM_STRICT = "llm_strict"
+    LLM_HYBRID = "llm_hybrid"
+
+
 class ActionRequestModel(BaseModel):
     """Strict request contract passed from Python to crs_guard_ffi.dll."""
 
@@ -162,6 +170,7 @@ class RunCampaignRequestModel(BaseModel):
     raw_scope_json: Optional[str] = Field(default=None, max_length=131072)
     current_epoch_seconds: Optional[int] = Field(default=None, gt=0)
     approval_token: Optional[str] = Field(default=None, max_length=512)
+    reasoning_mode: ReasoningMode = Field(default=ReasoningMode.DETERMINISTIC)
 
 
 class CampaignResponseModel(BaseModel):
@@ -204,3 +213,24 @@ class CampaignSummaryModel(BaseModel):
     verified_patches_count: int
     guard_rejections_count: int
     report_sha256: str
+
+
+class FenceCheckRequestModel(BaseModel):
+    """Request payload for testing PromptInjectionFence against untrusted snippets."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    file_path: str = Field(default="src/sample.py", min_length=1, max_length=512)
+    numbered_snippet: str = Field(min_length=1, max_length=24000)
+
+
+class FenceCheckResponseModel(BaseModel):
+    """Diagnostic response showing nonce isolation and detected prompt-injection signals."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    nonce: str
+    has_injection_signals: bool
+    sanitized_escapes_count: int
+    detected_patterns: list[str]
+    fenced_user_prompt: str

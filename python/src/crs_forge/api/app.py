@@ -15,6 +15,12 @@ from fastapi.responses import JSONResponse
 from crs_forge import __version__
 from crs_forge.agents import CampaignRequest, MultiAgentOrchestrator
 from crs_forge.bridge.guard_client import GuardClient, GuardClientError, GuardDecisionResult
+from crs_forge.llm import (
+    LlmProviderError,
+    LlmValidationError,
+    PromptInjectionFence,
+    build_reasoning_backend_from_mode,
+)
 from crs_forge.models.agent_messages import AgentRole
 from crs_forge.models.guard_contracts import (
     AuditChainResponseModel,
@@ -23,6 +29,8 @@ from crs_forge.models.guard_contracts import (
     CampaignResponseModel,
     CampaignSummaryModel,
     DecisionStatus,
+    FenceCheckRequestModel,
+    FenceCheckResponseModel,
     GuardDecisionResponseModel,
     HealthResponseModel,
     RunCampaignRequestModel,
@@ -218,6 +226,22 @@ def create_app(
             content=body.model_dump(),
         )
 
+    @application.post("/api/v1/llm/fence-check", response_model=FenceCheckResponseModel)
+    def check_prompt_fence(payload: FenceCheckRequestModel) -> JSONResponse:
+        fence = PromptInjectionFence()
+        fenced = fence.build_analysis_prompt(
+            file_path=payload.file_path,
+            numbered_snippet=payload.numbered_snippet,
+        )
+        body = FenceCheckResponseModel(
+            nonce=fenced.nonce,
+            has_injection_signals=fenced.has_injection_signals,
+            sanitized_escapes_count=fenced.sanitized_escapes_count,
+            detected_patterns=[s.pattern_name for s in fenced.injection_signals],
+            fenced_user_prompt=fenced.user_prompt,
+        )
+        return JSONResponse(status_code=status.HTTP_200_OK, content=body.model_dump())
+
     @application.post("/api/v1/campaigns/run", response_model=CampaignResponseModel)
     def run_defensive_campaign(payload: RunCampaignRequestModel, req: Request) -> JSONResponse:
         client = _get_guard_client(req)
@@ -272,18 +296,25 @@ def create_app(
             else:
                 extra_rejections += 1
 
-        orchestrator = MultiAgentOrchestrator(registry, logger)
-        orch_res = orchestrator.run_campaign(
-            CampaignRequest(
-                correlation_id=payload.correlation_id,
-                operator_id=payload.operator_id,
-                trust_zone=payload.trust_zone,
-                project_id=payload.project_id,
-                target_files=payload.target_files,
-                scope=scope,
-                approval_token=payload.approval_token,
+        backend = build_reasoning_backend_from_mode(payload.reasoning_mode.value, logger=logger)
+        orchestrator = MultiAgentOrchestrator(registry, logger, reasoning_backend=backend)
+        try:
+            orch_res = orchestrator.run_campaign(
+                CampaignRequest(
+                    correlation_id=payload.correlation_id,
+                    operator_id=payload.operator_id,
+                    trust_zone=payload.trust_zone,
+                    project_id=payload.project_id,
+                    target_files=payload.target_files,
+                    scope=scope,
+                    approval_token=payload.approval_token,
+                )
             )
-        )
+        except (LlmProviderError, LlmValidationError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Fail-closed LLM reasoning failure: {exc}",
+            ) from exc
 
         combined_findings = ast_findings + dep_findings
         total_rejections = len(orch_res.guard_rejections) + extra_rejections

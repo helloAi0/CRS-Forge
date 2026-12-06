@@ -20,6 +20,7 @@ from crs_forge.cli.scope_signer import (
     load_trusted_keys_file,
     verify_signed_scope_dict,
 )
+from crs_forge.llm import PromptInjectionFence, build_reasoning_backend_from_mode
 from crs_forge.models.agent_messages import AgentRole
 from crs_forge.models.guard_contracts import OperationCategory, TrustZone
 from crs_forge.pipeline import register_phase4_pipeline_tools
@@ -163,7 +164,8 @@ def _cmd_run_campaign(args: argparse.Namespace) -> int:
             else:
                 extra_rejections += 1
 
-        orchestrator = MultiAgentOrchestrator(registry, logger)
+        backend = build_reasoning_backend_from_mode(args.reasoning_mode, logger=logger)
+        orchestrator = MultiAgentOrchestrator(registry, logger, reasoning_backend=backend)
         orch_res = orchestrator.run_campaign(
             CampaignRequest(
                 correlation_id=correlation_id,
@@ -214,6 +216,7 @@ def _cmd_run_campaign(args: argparse.Namespace) -> int:
     summary = {
         "correlation_id": correlation_id,
         "status": orch_res.status,
+        "reasoning_mode": args.reasoning_mode,
         "safety_audit_passed": orch_res.safety_audit_passed,
         "audit_chain_valid": chain_valid,
         "report_sha256": record.report_sha256,
@@ -267,6 +270,26 @@ def _cmd_export_report(args: argparse.Namespace) -> int:
         print(json.dumps(rec.to_sarif(), indent=2))
     else:
         print(json.dumps(exported, indent=2))
+    return 0
+
+
+def _cmd_test_llm_fence(args: argparse.Namespace) -> int:
+    fence = PromptInjectionFence()
+    fenced = fence.build_analysis_prompt(
+        file_path=args.file_path,
+        numbered_snippet=args.snippet,
+    )
+    print(
+        json.dumps(
+            {
+                "nonce": fenced.nonce,
+                "has_injection_signals": fenced.has_injection_signals,
+                "sanitized_escapes_count": fenced.sanitized_escapes_count,
+                "detected_patterns": [s.pattern_name for s in fenced.injection_signals],
+            },
+            indent=2,
+        )
+    )
     return 0
 
 
@@ -334,6 +357,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_camp.add_argument("--dep-file", dest="dependency_files", action="append", default=[])
     p_camp.add_argument("--approval-token", default=None)
     p_camp.add_argument("--correlation-id", default=None)
+    p_camp.add_argument("--reasoning-mode", choices=["deterministic", "llm_strict", "llm_hybrid"], default="deterministic")
     p_camp.add_argument("--audit-log", default="logs/cli_guard_audit.jsonl")
     p_camp.add_argument("--ops-log", default="logs/cli_python_ops.jsonl")
     p_camp.add_argument("--db-path", default="logs/campaigns.sqlite3")
@@ -352,6 +376,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_exp.add_argument("--sarif-out", default=None)
     p_exp.add_argument("--md-out", default=None)
     p_exp.set_defaults(func=_cmd_export_report)
+
+    p_fence = subparsers.add_parser("test-llm-fence", help="Verify prompt-injection neutralization on a code snippet.")
+    p_fence.add_argument("--file-path", default="src/sample.py")
+    p_fence.add_argument("--snippet", required=True)
+    p_fence.set_defaults(func=_cmd_test_llm_fence)
 
     p_rt = subparsers.add_parser("redteam-bench", help="Run the 6-vector adversarial security benchmark.")
     p_rt.set_defaults(func=_cmd_redteam_bench)

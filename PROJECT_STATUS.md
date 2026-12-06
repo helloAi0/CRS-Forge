@@ -1,8 +1,8 @@
 # CRS-Forge — Project Status
 
 **Last Updated:** 2026-12-06  
-**Current Phase:** Phase 6 Complete — Full Stack + Persistent Reporting (Phases 0–6) Verified  
-**Verified Tests:** 19/19 C++ GoogleTests + 27/27 Python Pytest Suite + 6/6 Red-Team Security Benchmark
+**Current Phase:** Phase 7 Complete — Full Stack + Fenced Live LLM Reasoning Provider (Phases 0–7) Verified  
+**Verified Tests:** 19/19 C++ GoogleTests + 32/32 Python Pytest Suite + 6/6 Red-Team Security Benchmark
 
 ---
 
@@ -26,9 +26,12 @@
 ### Phase 6 — Security Reporting, SQLite WAL Campaign Ledger & History API (`crs_forge.reporting` & `crs_forge.storage`)
 - Implemented OASIS SARIF v2.1.0 exporter (`export_campaign_to_sarif`), Markdown assessment reporter (`render_campaign_markdown`), SQLite WAL ledger (`CampaignStore`), CLI `list-campaigns` & `export-report` commands, and FastAPI `GET /api/v1/campaigns` + `/sarif` endpoints.
 
+### Phase 7 — Pluggable Live LLM Reasoning Provider & Prompt-Injection Fencing (`crs_forge.llm`)
+- Implemented `PromptInjectionFence` (per-request cryptographic nonce delimiters + tag-breakout sanitizer), `StructuredOutputValidator` (Pydantic v2 `extra="forbid"`, disk line grounding, unsafe-diff blocking), `OpenAICompatibleLlmClient`, `FencedLlmReasoningBackend` (`deterministic`, `llm_strict`, `llm_hybrid`), `POST /api/v1/llm/fence-check`, and `crs-forge test-llm-fence`.
+
 ---
 
 ## 2. Verification Summary
 - **C++ GoogleTest Suite (`ctest --test-dir cpp\build -C Release`):** `19/19` passed.
-- **Python Pytest Suite (`pytest python\tests`):** `27/27` passed.
+- **Python Pytest Suite (`pytest python\tests`):** `32/32` passed.
 - **Red-Team Security Benchmark (`crs-forge redteam-bench`):** `6/6` attacks blocked fail-closed with intact SHA-256 audit chain.
