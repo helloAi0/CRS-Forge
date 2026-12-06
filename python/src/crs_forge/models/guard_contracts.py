@@ -166,6 +166,7 @@ class RunCampaignRequestModel(BaseModel):
     project_id: str = Field(min_length=1, max_length=128)
     target_files: list[str] = Field(default_factory=list, max_length=200)
     dependency_files: list[str] = Field(default_factory=list, max_length=50)
+    regression_test_paths: list[str] = Field(default_factory=list, max_length=50)
     workspace_dir: Optional[str] = Field(default=None, max_length=1024)
     scope_file_path: Optional[str] = Field(default=None, max_length=1024)
     raw_scope_json: Optional[str] = Field(default=None, max_length=131072)
@@ -195,8 +196,25 @@ class CampaignResponseModel(BaseModel):
     staged_patches_count: int
     verified_patches_count: int
     guard_rejections_count: int
+    regression_passed: Optional[bool] = None
+    regression_results: list[dict[str, Any]] = Field(default_factory=list)
     findings: list[dict[str, Any]]
     staged_patches: list[dict[str, Any]]
+
+
+class PatchBundleResponseModel(BaseModel):
+    """Verified unified .patch bundle and SHA-256 manifest returned by GET /api/v1/campaigns/{id}/patches."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    correlation_id: str
+    project_id: str
+    operator_id: str
+    verified_patch_count: int
+    skipped_unverified_count: int
+    bundle_sha256: str
+    included_patches: list[dict[str, Any]]
+    unified_patch_bundle: str
 
 
 class CampaignSummaryModel(BaseModel):

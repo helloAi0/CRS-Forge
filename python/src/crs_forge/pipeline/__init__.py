@@ -28,7 +28,17 @@ from crs_forge.pipeline.workspace_scanner import (
     discover_workspace_targets,
 )
 
+
+from crs_forge.pipeline.regression_runner import (
+    RegressionRunResult,
+    SandboxedRegressionRunner,
+    register_phase9_regression_tools,
+)
+
 __all__ = [
+    "RegressionRunResult",
+    "SandboxedRegressionRunner",
+    "register_phase9_regression_tools",
     "WorkspaceDiscoveryResult",
     "discover_workspace_targets",
     "ApplyVerifiedPatchInput",

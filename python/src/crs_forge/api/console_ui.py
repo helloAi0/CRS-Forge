@@ -167,6 +167,8 @@ def render_operator_console_html() -> str:
       <input id="scopeFile" placeholder="C:/Users/user/Projects/CRS-Forge/scope.json" />
       <label for="workspaceDir">Workspace Directory (Recursive Scan)</label>
       <input id="workspaceDir" placeholder="C:/Users/user/Projects/target_repo" />
+      <label for="regTests">Regression Test Paths (Comma-Separated Pytest Files, Optional)</label>
+      <input id="regTests" placeholder="C:/Users/user/Projects/target_repo/tests/test_app.py" />
       <div class="row">
         <div>
           <label for="reasoningMode">Reasoning Mode</label>
@@ -199,7 +201,7 @@ def render_operator_console_html() -> str:
     </section>
 
     <section class="card full">
-      <h2>3. SQLite WAL Campaign Ledger &amp; SARIF v2.1.0 Reports</h2>
+      <h2>3. SQLite WAL Campaign Ledger, SARIF v2.1.0 &amp; Verified .patch Bundles</h2>
       <button style="margin-top:0;margin-bottom:12px;" onclick="refreshLedger()">Refresh Campaign History</button>
       <table>
         <thead>
@@ -211,14 +213,14 @@ def render_operator_console_html() -> str:
             <th>Deps</th>
             <th>Verified Patches</th>
             <th>Audit Chain</th>
-            <th>Report</th>
+            <th>Artifacts</th>
           </tr>
         </thead>
         <tbody id="ledgerBody">
           <tr><td colspan="8" style="color:var(--muted);">Loading persisted campaigns...</td></tr>
         </tbody>
       </table>
-      <pre id="sarifPreview" style="margin-top:12px;">Select "View SARIF v2.1.0" on any campaign row to inspect OASIS SARIF output.</pre>
+      <pre id="sarifPreview" style="margin-top:12px;">Select "View SARIF v2.1.0" or "View .patch Bundle" on any campaign row.</pre>
     </section>
   </main>
 
@@ -241,6 +243,8 @@ def render_operator_console_html() -> str:
     async function runCampaign() {{
       const out = document.getElementById('campaignOutput');
       out.textContent = 'Running campaign through C++ Guard and 6-agent pipeline...';
+      const rawReg = document.getElementById('regTests').value.trim();
+      const regPaths = rawReg ? rawReg.split(',').map(s => s.trim()).filter(Boolean) : [];
       const payload = {{
         correlation_id: document.getElementById('corrId').value.trim(),
         operator_id: document.getElementById('operatorId').value.trim(),
@@ -248,6 +252,7 @@ def render_operator_console_html() -> str:
         trust_zone: document.getElementById('trustZone').value,
         scope_file_path: document.getElementById('scopeFile').value.trim() || null,
         workspace_dir: document.getElementById('workspaceDir').value.trim() || null,
+        regression_test_paths: regPaths,
         reasoning_mode: document.getElementById('reasoningMode').value,
         approval_token: document.getElementById('approvalToken').value || null
       }};
@@ -281,6 +286,13 @@ def render_operator_console_html() -> str:
       preview.textContent = JSON.stringify(await res.json(), null, 2);
     }}
 
+    async function viewPatchBundle(corrId) {{
+      const preview = document.getElementById('sarifPreview');
+      const res = await fetch('/api/v1/campaigns/' + encodeURIComponent(corrId) + '/patches');
+      const data = await res.json();
+      preview.textContent = 'Bundle SHA-256: ' + data.bundle_sha256 + '\\n\\n' + data.unified_patch_bundle;
+    }}
+
     async function refreshLedger() {{
       const tbody = document.getElementById('ledgerBody');
       const res = await fetch('/api/v1/campaigns');
@@ -298,7 +310,10 @@ def render_operator_console_html() -> str:
           <td>${{r.dependency_findings_count}}</td>
           <td>${{r.verified_patches_count}}/${{r.staged_patches_count}}</td>
           <td>${{r.audit_chain_valid ? 'VALID' : 'TAMPERED'}}</td>
-          <td><button style="margin:0;padding:4px 8px;" onclick="viewSarif('${{r.correlation_id}}')">View SARIF v2.1.0</button></td>
+          <td style="display:flex;gap:6px;">
+            <button style="margin:0;padding:4px 8px;" onclick="viewSarif('${{r.correlation_id}}')">View SARIF v2.1.0</button>
+            <button style="margin:0;padding:4px 8px;" onclick="viewPatchBundle('${{r.correlation_id}}')">View .patch Bundle</button>
+          </td>
         </tr>
       `).join('');
     }}

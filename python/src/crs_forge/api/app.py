@@ -34,9 +34,15 @@ from crs_forge.models.guard_contracts import (
     FenceCheckResponseModel,
     GuardDecisionResponseModel,
     HealthResponseModel,
+    PatchBundleResponseModel,
     RunCampaignRequestModel,
 )
-from crs_forge.pipeline import discover_workspace_targets, register_phase4_pipeline_tools
+from crs_forge.pipeline import (
+    discover_workspace_targets,
+    register_phase4_pipeline_tools,
+    register_phase9_regression_tools,
+)
+from crs_forge.reporting import build_verified_patch_bundle
 from crs_forge.storage import CampaignStore
 from crs_forge.telemetry.structured_logger import StructuredLogger
 from crs_forge.tools import PermissionAwareToolRegistry, ScopeBinding
@@ -310,6 +316,7 @@ def create_app(
         )
         registry = PermissionAwareToolRegistry(client, logger)
         register_phase4_pipeline_tools(registry)
+        register_phase9_regression_tools(registry)
 
         ast_findings: list[dict[str, Any]] = []
         dep_findings: list[dict[str, Any]] = []
@@ -371,9 +378,45 @@ def create_app(
                 detail=f"Fail-closed LLM reasoning failure: {exc}",
             ) from exc
 
+        serialized_patches = [p.model_dump(mode="json") for p in orch_res.staged_patches]
+        regression_results: list[dict[str, Any]] = []
+        regression_passed: Optional[bool] = None
+
+        if payload.regression_test_paths and serialized_patches:
+            all_passed = True
+            for sp in serialized_patches:
+                if not sp.get("verified"):
+                    continue
+                reg_res = registry.invoke(
+                    tool_name="run_sandboxed_regression",
+                    agent_id="agent-patch-verifier-01",
+                    agent_role=AgentRole.PATCH_VERIFIER,
+                    operator_id=payload.operator_id,
+                    correlation_id=payload.correlation_id,
+                    trust_zone=payload.trust_zone,
+                    project_id=payload.project_id,
+                    target=str(sp["target_file"]),
+                    arguments={
+                        "runner_kind": "pytest",
+                        "unified_diff": str(sp["unified_diff"]),
+                        "test_paths": list(payload.regression_test_paths),
+                    },
+                    scope=scope,
+                )
+                if reg_res.executed:
+                    regression_results.append(reg_res.output)
+                    if not reg_res.output.get("passed", False):
+                        all_passed = False
+                        sp["verified"] = False
+                else:
+                    extra_rejections += 1
+                    all_passed = False
+                    sp["verified"] = False
+            regression_passed = all_passed if regression_results else False
+
+        verified_count = sum(1 for sp in serialized_patches if sp.get("verified"))
         combined_findings = ast_findings + dep_findings
         total_rejections = len(orch_res.guard_rejections) + extra_rejections
-        serialized_patches = [p.model_dump(mode="json") for p in orch_res.staged_patches]
         chain_ok = client.verify_audit_chain().valid
 
         store.save_campaign(
@@ -389,7 +432,7 @@ def create_app(
             orchestrator_findings_count=len(orch_res.findings),
             validated_findings_count=len(orch_res.validated_finding_ids),
             staged_patches_count=len(serialized_patches),
-            verified_patches_count=len(orch_res.verified_patch_ids),
+            verified_patches_count=verified_count,
             guard_rejections_count=total_rejections,
             findings=combined_findings,
             staged_patches=serialized_patches,
@@ -404,8 +447,10 @@ def create_app(
             orchestrator_findings_count=len(orch_res.findings),
             validated_findings_count=len(orch_res.validated_finding_ids),
             staged_patches_count=len(serialized_patches),
-            verified_patches_count=len(orch_res.verified_patch_ids),
+            verified_patches_count=verified_count,
             guard_rejections_count=total_rejections,
+            regression_passed=regression_passed,
+            regression_results=regression_results,
             findings=combined_findings,
             staged_patches=serialized_patches,
         )
@@ -460,6 +505,24 @@ def create_app(
                 detail=f"Campaign '{correlation_id}' not found.",
             )
         return JSONResponse(status_code=status.HTTP_200_OK, content=rec.to_sarif())
+
+    @application.get("/api/v1/campaigns/{correlation_id}/patches", response_model=PatchBundleResponseModel)
+    def get_campaign_patches(correlation_id: str, req: Request) -> JSONResponse:
+        store: CampaignStore = req.app.state.campaign_store
+        rec = store.get_campaign(correlation_id)
+        if rec is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Campaign '{correlation_id}' not found.",
+            )
+        bundle = build_verified_patch_bundle(
+            correlation_id=rec.correlation_id,
+            project_id=rec.project_id,
+            operator_id=rec.operator_id,
+            staged_patches=rec.staged_patches,
+            findings=rec.findings,
+        )
+        return JSONResponse(status_code=status.HTTP_200_OK, content=bundle.to_dict())
 
     return application
 

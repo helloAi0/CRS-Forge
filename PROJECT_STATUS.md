@@ -1,8 +1,8 @@
 # CRS-Forge — Project Status
 
 **Last Updated:** 2026-12-06  
-**Current Phase:** Phase 8 Complete — Full Stack + Recursive Workspace Scanner & Operator Security Console (Phases 0–8) Verified  
-**Verified Tests:** 19/19 C++ GoogleTests + 35/35 Python Pytest Suite + 6/6 Red-Team Security Benchmark
+**Current Phase:** Phase 9 Complete — Full Stack + Sandboxed Regression Runner & Verified Patch Bundle Export (Phases 0–9) Verified  
+**Verified Tests:** 19/19 C++ GoogleTests + 38/38 Python Pytest Suite + 6/6 Red-Team Security Benchmark
 
 ---
 
@@ -32,9 +32,12 @@
 ### Phase 8 — Recursive Workspace Discovery, Operator Security Console & `crs-forge serve` (`crs_forge.pipeline.workspace_scanner` & `crs_forge.api.console_ui`)
 - Implemented exclusion-aware `discover_workspace_targets` repository walker, air-gapped HTML/CSS/JS Operator Security Console (`GET /` & `GET /console`), `--workspace-dir` repository scanning in CLI/API, and `crs-forge serve` runtime command.
 
+### Phase 9 — Sandboxed Pytest/CTest Regression Runner & Verified Patch Bundle Export (`crs_forge.pipeline.regression_runner` & `crs_forge.reporting.patch_bundle`)
+- Implemented `SandboxedRegressionRunner` (`pytest` and `ctest` execution against staged patches with scrubbed environment, `shell=False`, and atomic SHA-256 rollback), Guard-mediated `run_sandboxed_regression` tool, `build_verified_patch_bundle` (`git apply`-compatible `.patch` + `bundle_sha256`), `GET /api/v1/campaigns/{id}/patches`, Console `.patch` inspector, and CLI `--regression-test` / `--patch-out` flags.
+
 ---
 
 ## 2. Verification Summary
 - **C++ GoogleTest Suite (`ctest --test-dir cpp\build -C Release`):** `19/19` passed.
-- **Python Pytest Suite (`pytest python\tests`):** `35/35` passed.
+- **Python Pytest Suite (`pytest python\tests`):** `38/38` passed.
 - **Red-Team Security Benchmark (`crs-forge redteam-bench`):** `6/6` attacks blocked fail-closed with intact SHA-256 audit chain.

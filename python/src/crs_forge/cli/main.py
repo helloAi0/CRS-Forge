@@ -24,7 +24,12 @@ from crs_forge.cli.scope_signer import (
 from crs_forge.llm import PromptInjectionFence, build_reasoning_backend_from_mode
 from crs_forge.models.agent_messages import AgentRole
 from crs_forge.models.guard_contracts import OperationCategory, TrustZone
-from crs_forge.pipeline import discover_workspace_targets, register_phase4_pipeline_tools
+from crs_forge.pipeline import (
+    discover_workspace_targets,
+    register_phase4_pipeline_tools,
+    register_phase9_regression_tools,
+)
+from crs_forge.reporting import build_verified_patch_bundle
 from crs_forge.storage import CampaignStore
 from crs_forge.telemetry.structured_logger import StructuredLogger
 from crs_forge.tools import PermissionAwareToolRegistry, ScopeBinding
@@ -115,6 +120,7 @@ def _cmd_run_campaign(args: argparse.Namespace) -> int:
 
     normalized_targets = [Path(t).as_posix() for t in (args.targets or [])]
     normalized_deps = [Path(d).as_posix() for d in (args.dependency_files or [])]
+    normalized_reg_tests = [Path(r).as_posix() for r in (args.regression_tests or [])]
 
     if args.workspace_dir:
         exclusions = [str(x) for x in scope_dict.get("excluded_targets", [])]
@@ -140,6 +146,7 @@ def _cmd_run_campaign(args: argparse.Namespace) -> int:
         logger = StructuredLogger(args.ops_log)
         registry = PermissionAwareToolRegistry(client, logger)
         register_phase4_pipeline_tools(registry)
+        register_phase9_regression_tools(registry)
         scope = ScopeBinding(scope_file_path=scope_path.as_posix())
 
         ast_findings: list[dict[str, Any]] = []
@@ -195,10 +202,45 @@ def _cmd_run_campaign(args: argparse.Namespace) -> int:
                 approval_token=args.approval_token,
             )
         )
+
+        serialized_patches = [p.model_dump(mode="json") for p in orch_res.staged_patches]
+        regression_passed: Optional[bool] = None
+
+        if normalized_reg_tests and serialized_patches:
+            all_passed = True
+            for sp in serialized_patches:
+                if not sp.get("verified"):
+                    continue
+                reg_res = registry.invoke(
+                    tool_name="run_sandboxed_regression",
+                    agent_id="cli-patch-verifier-01",
+                    agent_role=AgentRole.PATCH_VERIFIER,
+                    operator_id=args.operator_id,
+                    correlation_id=correlation_id,
+                    trust_zone=zone,
+                    project_id=project_id,
+                    target=str(sp["target_file"]),
+                    arguments={
+                        "runner_kind": "pytest",
+                        "unified_diff": str(sp["unified_diff"]),
+                        "test_paths": normalized_reg_tests,
+                    },
+                    scope=scope,
+                )
+                if reg_res.executed:
+                    if not reg_res.output.get("passed", False):
+                        all_passed = False
+                        sp["verified"] = False
+                else:
+                    extra_rejections += 1
+                    all_passed = False
+                    sp["verified"] = False
+            regression_passed = all_passed
+
         chain_valid = client.verify_audit_chain().valid
 
+    verified_count = sum(1 for sp in serialized_patches if sp.get("verified"))
     combined_findings = ast_findings + dep_findings
-    serialized_patches = [p.model_dump(mode="json") for p in orch_res.staged_patches]
     total_rejections = len(orch_res.guard_rejections) + extra_rejections
 
     store = CampaignStore(args.db_path)
@@ -215,7 +257,7 @@ def _cmd_run_campaign(args: argparse.Namespace) -> int:
         orchestrator_findings_count=len(orch_res.findings),
         validated_findings_count=len(orch_res.validated_finding_ids),
         staged_patches_count=len(serialized_patches),
-        verified_patches_count=len(orch_res.verified_patch_ids),
+        verified_patches_count=verified_count,
         guard_rejections_count=total_rejections,
         findings=combined_findings,
         staged_patches=serialized_patches,
@@ -231,7 +273,21 @@ def _cmd_run_campaign(args: argparse.Namespace) -> int:
         md_path.parent.mkdir(parents=True, exist_ok=True)
         md_path.write_text(record.to_markdown(), encoding="utf-8")
 
-    summary = {
+    patch_bundle_sha = ""
+    if args.patch_out:
+        bundle = build_verified_patch_bundle(
+            correlation_id=correlation_id,
+            project_id=project_id,
+            operator_id=args.operator_id,
+            staged_patches=serialized_patches,
+            findings=combined_findings,
+        )
+        patch_path = Path(args.patch_out)
+        patch_path.parent.mkdir(parents=True, exist_ok=True)
+        patch_path.write_text(bundle.unified_patch_bundle, encoding="utf-8")
+        patch_bundle_sha = bundle.bundle_sha256
+
+    summary: dict[str, Any] = {
         "correlation_id": correlation_id,
         "status": orch_res.status,
         "reasoning_mode": args.reasoning_mode,
@@ -242,9 +298,13 @@ def _cmd_run_campaign(args: argparse.Namespace) -> int:
         "dependency_findings_count": len(dep_findings),
         "orchestrator_findings_count": len(orch_res.findings),
         "staged_patches_count": len(serialized_patches),
-        "verified_patches_count": len(orch_res.verified_patch_ids),
+        "verified_patches_count": verified_count,
         "guard_rejections_count": total_rejections,
     }
+    if regression_passed is not None:
+        summary["regression_passed"] = regression_passed
+    if patch_bundle_sha:
+        summary["patch_bundle_sha256"] = patch_bundle_sha
     print(json.dumps(summary, indent=2))
     return 0 if (orch_res.status == "COMPLETED" and chain_valid) else 2
 
@@ -284,7 +344,22 @@ def _cmd_export_report(args: argparse.Namespace) -> int:
         md_path.write_text(rec.to_markdown(), encoding="utf-8")
         exported["md_out"] = md_path.as_posix()
 
-    if not args.sarif_out and not args.md_out:
+    if args.patch_out:
+        bundle = build_verified_patch_bundle(
+            correlation_id=rec.correlation_id,
+            project_id=rec.project_id,
+            operator_id=rec.operator_id,
+            staged_patches=rec.staged_patches,
+            findings=rec.findings,
+        )
+        patch_path = Path(args.patch_out)
+        patch_path.parent.mkdir(parents=True, exist_ok=True)
+        patch_path.write_text(bundle.unified_patch_bundle, encoding="utf-8")
+        exported["patch_out"] = patch_path.as_posix()
+        exported["verified_patch_count"] = bundle.verified_patch_count
+        exported["bundle_sha256"] = bundle.bundle_sha256
+
+    if not args.sarif_out and not args.md_out and not args.patch_out:
         print(json.dumps(rec.to_sarif(), indent=2))
     else:
         print(json.dumps(exported, indent=2))
@@ -393,6 +468,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_camp.add_argument("--target", dest="targets", action="append", default=[])
     p_camp.add_argument("--workspace-dir", default=None)
     p_camp.add_argument("--dep-file", dest="dependency_files", action="append", default=[])
+    p_camp.add_argument("--regression-test", dest="regression_tests", action="append", default=[])
     p_camp.add_argument("--approval-token", default=None)
     p_camp.add_argument("--correlation-id", default=None)
     p_camp.add_argument("--reasoning-mode", choices=["deterministic", "llm_strict", "llm_hybrid"], default="deterministic")
@@ -401,6 +477,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_camp.add_argument("--db-path", default="logs/campaigns.sqlite3")
     p_camp.add_argument("--sarif-out", default=None)
     p_camp.add_argument("--md-out", default=None)
+    p_camp.add_argument("--patch-out", default=None)
     p_camp.set_defaults(func=_cmd_run_campaign)
 
     p_list = subparsers.add_parser("list-campaigns", help="List persisted campaigns from the SQLite WAL ledger.")
@@ -408,11 +485,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_list.add_argument("--limit", type=int, default=50)
     p_list.set_defaults(func=_cmd_list_campaigns)
 
-    p_exp = subparsers.add_parser("export-report", help="Export SARIF v2.1.0 and/or Markdown reports for a stored campaign.")
+    p_exp = subparsers.add_parser("export-report", help="Export SARIF v2.1.0, Markdown, and/or .patch bundles.")
     p_exp.add_argument("--correlation-id", required=True)
     p_exp.add_argument("--db-path", default="logs/campaigns.sqlite3")
     p_exp.add_argument("--sarif-out", default=None)
     p_exp.add_argument("--md-out", default=None)
+    p_exp.add_argument("--patch-out", default=None)
     p_exp.set_defaults(func=_cmd_export_report)
 
     p_fence = subparsers.add_parser("test-llm-fence", help="Verify prompt-injection neutralization on a code snippet.")
