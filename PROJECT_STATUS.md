@@ -1,8 +1,8 @@
 # CRS-Forge — Project Status
 
 **Last Updated:** 2026-12-06  
-**Current Phase:** Phase 5 Complete — Full Stack (Phases 0–5) Verified & Operational  
-**Verified Tests:** 19/19 C++ GoogleTests + 23/23 Python Pytest Suite + 6/6 Red-Team Security Benchmark
+**Current Phase:** Phase 6 Complete — Full Stack + Persistent Reporting (Phases 0–6) Verified  
+**Verified Tests:** 19/19 C++ GoogleTests + 27/27 Python Pytest Suite + 6/6 Red-Team Security Benchmark
 
 ---
 
@@ -23,9 +23,12 @@
 ### Phase 5 — Operator CLI, Signed Scope Tooling & Red-Team Security Benchmark (`crs_forge.cli`)
 - Implemented `crs-forge` console CLI (`keygen`, `sign-scope`, `verify-scope`, `verify-audit`, `run-campaign`, `redteam-bench`) and automated 6-vector adversarial red-team benchmark suite.
 
+### Phase 6 — Security Reporting, SQLite WAL Campaign Ledger & History API (`crs_forge.reporting` & `crs_forge.storage`)
+- Implemented OASIS SARIF v2.1.0 exporter (`export_campaign_to_sarif`), Markdown assessment reporter (`render_campaign_markdown`), SQLite WAL ledger (`CampaignStore`), CLI `list-campaigns` & `export-report` commands, and FastAPI `GET /api/v1/campaigns` + `/sarif` endpoints.
+
 ---
 
 ## 2. Verification Summary
 - **C++ GoogleTest Suite (`ctest --test-dir cpp\build -C Release`):** `19/19` passed.
-- **Python Pytest Suite (`pytest python\tests`):** `23/23` passed.
+- **Python Pytest Suite (`pytest python\tests`):** `27/27` passed.
 - **Red-Team Security Benchmark (`crs-forge redteam-bench`):** `6/6` attacks blocked fail-closed with intact SHA-256 audit chain.

@@ -21,12 +21,14 @@ from crs_forge.models.guard_contracts import (
     AuthorizeFileRequestModel,
     AuthorizeJsonRequestModel,
     CampaignResponseModel,
+    CampaignSummaryModel,
     DecisionStatus,
     GuardDecisionResponseModel,
     HealthResponseModel,
     RunCampaignRequestModel,
 )
 from crs_forge.pipeline import register_phase4_pipeline_tools
+from crs_forge.storage import CampaignStore
 from crs_forge.telemetry.structured_logger import StructuredLogger
 from crs_forge.tools import PermissionAwareToolRegistry, ScopeBinding
 
@@ -63,6 +65,7 @@ def create_app(
     operational_log_path: Optional[str | Path] = None,
     trusted_public_keys: Optional[Mapping[str, str]] = None,
     dll_path: Optional[str | Path] = None,
+    campaign_db_path: Optional[str | Path] = None,
 ) -> FastAPI:
     """Constructs the FastAPI application backed by a native C++ GuardClient instance."""
     resolved_audit_path = Path(
@@ -70,6 +73,11 @@ def create_app(
     )
     resolved_ops_path = Path(
         operational_log_path or os.environ.get("CRS_OPERATIONAL_LOG_PATH", "logs/python_ops.jsonl")
+    )
+    resolved_db_path = Path(
+        campaign_db_path
+        or os.environ.get("CRS_CAMPAIGN_DB_PATH")
+        or (resolved_audit_path.parent / "campaigns.sqlite3")
     )
     resolved_keys = (
         dict(trusted_public_keys)
@@ -80,6 +88,7 @@ def create_app(
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         logger = StructuredLogger(resolved_ops_path)
+        store = CampaignStore(resolved_db_path)
         client: Optional[GuardClient] = None
         init_error = ""
         try:
@@ -103,6 +112,7 @@ def create_app(
         application.state.guard_client = client
         application.state.guard_init_error = init_error
         application.state.structured_logger = logger
+        application.state.campaign_store = store
         try:
             yield
         finally:
@@ -212,6 +222,7 @@ def create_app(
     def run_defensive_campaign(payload: RunCampaignRequestModel, req: Request) -> JSONResponse:
         client = _get_guard_client(req)
         logger: StructuredLogger = req.app.state.structured_logger
+        store: CampaignStore = req.app.state.campaign_store
 
         scope = ScopeBinding(
             scope_file_path=payload.scope_file_path,
@@ -276,6 +287,27 @@ def create_app(
 
         combined_findings = ast_findings + dep_findings
         total_rejections = len(orch_res.guard_rejections) + extra_rejections
+        serialized_patches = [p.model_dump(mode="json") for p in orch_res.staged_patches]
+        chain_ok = client.verify_audit_chain().valid
+
+        store.save_campaign(
+            correlation_id=payload.correlation_id,
+            operator_id=payload.operator_id,
+            project_id=payload.project_id,
+            trust_zone=payload.trust_zone.value,
+            status=orch_res.status,
+            safety_audit_passed=orch_res.safety_audit_passed,
+            audit_chain_valid=chain_ok,
+            ast_findings_count=len(ast_findings),
+            dependency_findings_count=len(dep_findings),
+            orchestrator_findings_count=len(orch_res.findings),
+            validated_findings_count=len(orch_res.validated_finding_ids),
+            staged_patches_count=len(serialized_patches),
+            verified_patches_count=len(orch_res.verified_patch_ids),
+            guard_rejections_count=total_rejections,
+            findings=combined_findings,
+            staged_patches=serialized_patches,
+        )
 
         response_body = CampaignResponseModel(
             correlation_id=payload.correlation_id,
@@ -285,11 +317,11 @@ def create_app(
             dependency_findings_count=len(dep_findings),
             orchestrator_findings_count=len(orch_res.findings),
             validated_findings_count=len(orch_res.validated_finding_ids),
-            staged_patches_count=len(orch_res.staged_patches),
+            staged_patches_count=len(serialized_patches),
             verified_patches_count=len(orch_res.verified_patch_ids),
             guard_rejections_count=total_rejections,
             findings=combined_findings,
-            staged_patches=[p.model_dump(mode="json") for p in orch_res.staged_patches],
+            staged_patches=serialized_patches,
         )
         http_code = (
             status.HTTP_403_FORBIDDEN
@@ -297,6 +329,51 @@ def create_app(
             else status.HTTP_200_OK
         )
         return JSONResponse(status_code=http_code, content=response_body.model_dump())
+
+    @application.get("/api/v1/campaigns", response_model=list[CampaignSummaryModel])
+    def list_campaigns(req: Request, limit: int = 50) -> JSONResponse:
+        store: CampaignStore = req.app.state.campaign_store
+        records = store.list_campaigns(limit=limit)
+        return JSONResponse(
+            status_code=status.HTTP_200_OK,
+            content=[r.to_summary_dict() for r in records],
+        )
+
+    @application.get("/api/v1/campaigns/{correlation_id}", response_model=CampaignResponseModel)
+    def get_campaign_detail(correlation_id: str, req: Request) -> JSONResponse:
+        store: CampaignStore = req.app.state.campaign_store
+        rec = store.get_campaign(correlation_id)
+        if rec is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Campaign '{correlation_id}' not found.",
+            )
+        body = CampaignResponseModel(
+            correlation_id=rec.correlation_id,
+            status=rec.status,
+            safety_audit_passed=rec.safety_audit_passed,
+            ast_findings_count=rec.ast_findings_count,
+            dependency_findings_count=rec.dependency_findings_count,
+            orchestrator_findings_count=rec.orchestrator_findings_count,
+            validated_findings_count=rec.validated_findings_count,
+            staged_patches_count=rec.staged_patches_count,
+            verified_patches_count=rec.verified_patches_count,
+            guard_rejections_count=rec.guard_rejections_count,
+            findings=rec.findings,
+            staged_patches=rec.staged_patches,
+        )
+        return JSONResponse(status_code=status.HTTP_200_OK, content=body.model_dump())
+
+    @application.get("/api/v1/campaigns/{correlation_id}/sarif")
+    def get_campaign_sarif(correlation_id: str, req: Request) -> JSONResponse:
+        store: CampaignStore = req.app.state.campaign_store
+        rec = store.get_campaign(correlation_id)
+        if rec is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Campaign '{correlation_id}' not found.",
+            )
+        return JSONResponse(status_code=status.HTTP_200_OK, content=rec.to_sarif())
 
     return application
 

@@ -8,7 +8,7 @@ import sys
 import uuid
 from dataclasses import asdict
 from pathlib import Path
-from typing import Optional, Sequence
+from typing import Any, Optional, Sequence
 
 from crs_forge import __version__
 from crs_forge.agents import CampaignRequest, MultiAgentOrchestrator
@@ -23,6 +23,7 @@ from crs_forge.cli.scope_signer import (
 from crs_forge.models.agent_messages import AgentRole
 from crs_forge.models.guard_contracts import OperationCategory, TrustZone
 from crs_forge.pipeline import register_phase4_pipeline_tools
+from crs_forge.storage import CampaignStore
 from crs_forge.telemetry.structured_logger import StructuredLogger
 from crs_forge.tools import PermissionAwareToolRegistry, ScopeBinding
 
@@ -122,8 +123,10 @@ def _cmd_run_campaign(args: argparse.Namespace) -> int:
         register_phase4_pipeline_tools(registry)
         scope = ScopeBinding(scope_file_path=scope_path.as_posix())
 
-        ast_findings_count = 0
-        dep_findings_count = 0
+        ast_findings: list[dict[str, Any]] = []
+        dep_findings: list[dict[str, Any]] = []
+        extra_rejections = 0
+
         for target in normalized_targets:
             scan_res = registry.invoke(
                 tool_name="scan_ast_and_static",
@@ -138,7 +141,9 @@ def _cmd_run_campaign(args: argparse.Namespace) -> int:
                 scope=scope,
             )
             if scan_res.executed:
-                ast_findings_count += int(scan_res.output.get("findings_count", 0))
+                ast_findings.extend(scan_res.output.get("findings", []))
+            else:
+                extra_rejections += 1
 
         for dep_file in normalized_deps:
             dep_res = registry.invoke(
@@ -154,7 +159,9 @@ def _cmd_run_campaign(args: argparse.Namespace) -> int:
                 scope=scope,
             )
             if dep_res.executed:
-                dep_findings_count += int(dep_res.output.get("findings_count", 0))
+                dep_findings.extend(dep_res.output.get("findings", []))
+            else:
+                extra_rejections += 1
 
         orchestrator = MultiAgentOrchestrator(registry, logger)
         orch_res = orchestrator.run_campaign(
@@ -170,20 +177,97 @@ def _cmd_run_campaign(args: argparse.Namespace) -> int:
         )
         chain_valid = client.verify_audit_chain().valid
 
+    combined_findings = ast_findings + dep_findings
+    serialized_patches = [p.model_dump(mode="json") for p in orch_res.staged_patches]
+    total_rejections = len(orch_res.guard_rejections) + extra_rejections
+
+    store = CampaignStore(args.db_path)
+    record = store.save_campaign(
+        correlation_id=correlation_id,
+        operator_id=args.operator_id,
+        project_id=project_id,
+        trust_zone=zone.value,
+        status=orch_res.status,
+        safety_audit_passed=orch_res.safety_audit_passed,
+        audit_chain_valid=chain_valid,
+        ast_findings_count=len(ast_findings),
+        dependency_findings_count=len(dep_findings),
+        orchestrator_findings_count=len(orch_res.findings),
+        validated_findings_count=len(orch_res.validated_finding_ids),
+        staged_patches_count=len(serialized_patches),
+        verified_patches_count=len(orch_res.verified_patch_ids),
+        guard_rejections_count=total_rejections,
+        findings=combined_findings,
+        staged_patches=serialized_patches,
+    )
+
+    if args.sarif_out:
+        sarif_path = Path(args.sarif_out)
+        sarif_path.parent.mkdir(parents=True, exist_ok=True)
+        sarif_path.write_text(json.dumps(record.to_sarif(), indent=2) + "\n", encoding="utf-8")
+
+    if args.md_out:
+        md_path = Path(args.md_out)
+        md_path.parent.mkdir(parents=True, exist_ok=True)
+        md_path.write_text(record.to_markdown(), encoding="utf-8")
+
     summary = {
         "correlation_id": correlation_id,
         "status": orch_res.status,
         "safety_audit_passed": orch_res.safety_audit_passed,
         "audit_chain_valid": chain_valid,
-        "ast_findings_count": ast_findings_count,
-        "dependency_findings_count": dep_findings_count,
+        "report_sha256": record.report_sha256,
+        "ast_findings_count": len(ast_findings),
+        "dependency_findings_count": len(dep_findings),
         "orchestrator_findings_count": len(orch_res.findings),
-        "staged_patches_count": len(orch_res.staged_patches),
+        "staged_patches_count": len(serialized_patches),
         "verified_patches_count": len(orch_res.verified_patch_ids),
-        "guard_rejections_count": len(orch_res.guard_rejections),
+        "guard_rejections_count": total_rejections,
     }
     print(json.dumps(summary, indent=2))
     return 0 if (orch_res.status == "COMPLETED" and chain_valid) else 2
+
+
+def _cmd_list_campaigns(args: argparse.Namespace) -> int:
+    store = CampaignStore(args.db_path)
+    records = store.list_campaigns(limit=args.limit)
+    print(json.dumps([r.to_summary_dict() for r in records], indent=2))
+    return 0
+
+
+def _cmd_export_report(args: argparse.Namespace) -> int:
+    store = CampaignStore(args.db_path)
+    rec = store.get_campaign(args.correlation_id)
+    if rec is None:
+        print(
+            json.dumps(
+                {"error": f"Campaign '{args.correlation_id}' not found in {args.db_path}."},
+                indent=2,
+            )
+        )
+        return 1
+
+    exported: dict[str, Any] = {
+        "correlation_id": rec.correlation_id,
+        "report_sha256": rec.report_sha256,
+    }
+    if args.sarif_out:
+        sarif_path = Path(args.sarif_out)
+        sarif_path.parent.mkdir(parents=True, exist_ok=True)
+        sarif_path.write_text(json.dumps(rec.to_sarif(), indent=2) + "\n", encoding="utf-8")
+        exported["sarif_out"] = sarif_path.as_posix()
+
+    if args.md_out:
+        md_path = Path(args.md_out)
+        md_path.parent.mkdir(parents=True, exist_ok=True)
+        md_path.write_text(rec.to_markdown(), encoding="utf-8")
+        exported["md_out"] = md_path.as_posix()
+
+    if not args.sarif_out and not args.md_out:
+        print(json.dumps(rec.to_sarif(), indent=2))
+    else:
+        print(json.dumps(exported, indent=2))
+    return 0
 
 
 def _cmd_redteam_bench(args: argparse.Namespace) -> int:
@@ -208,9 +292,9 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     p_keygen = subparsers.add_parser("keygen", help="Generate an ECDSA P-256 operator keypair.")
-    p_keygen.add_argument("--key-id", required=True, help="Key identifier (e.g. prod-key-2026).")
-    p_keygen.add_argument("--private-key", required=True, help="Output PEM path for private key.")
-    p_keygen.add_argument("--trusted-keys", required=True, help="Output JSON path for public key registry.")
+    p_keygen.add_argument("--key-id", required=True)
+    p_keygen.add_argument("--private-key", required=True)
+    p_keygen.add_argument("--trusted-keys", required=True)
     p_keygen.set_defaults(func=_cmd_keygen)
 
     p_sign = subparsers.add_parser("sign-scope", help="Build and sign a canonical scope.json manifest.")
@@ -218,25 +302,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_sign.add_argument("--owner", required=True)
     p_sign.add_argument("--project-id", required=True)
     p_sign.add_argument("--trust-zone", default=TrustZone.ZONE_0_DEFENSIVE_DEV.value)
-    p_sign.add_argument("--target", dest="targets", action="append", required=True, help="Allowed target path (repeatable).")
-    p_sign.add_argument("--exclude", dest="excludes", action="append", default=[], help="Excluded target path (repeatable).")
-    p_sign.add_argument(
-        "--operation",
-        dest="operations",
-        action="append",
-        required=True,
-        help="Allowed OperationCategory (repeatable).",
-    )
+    p_sign.add_argument("--target", dest="targets", action="append", required=True)
+    p_sign.add_argument("--exclude", dest="excludes", action="append", default=[])
+    p_sign.add_argument("--operation", dest="operations", action="append", required=True)
     p_sign.add_argument("--approved-by", default=None)
     p_sign.add_argument("--approval-ref", default="CHG-2026-CLI")
     p_sign.add_argument("--max-tier", type=int, default=2)
-    p_sign.add_argument("--approval-token", default=None, help="Human approval token (hashed to SHA-256 inside scope).")
+    p_sign.add_argument("--approval-token", default=None)
     p_sign.add_argument("--valid-days", type=int, default=30)
     p_sign.add_argument("--allow-network-egress", action="store_true")
     p_sign.add_argument("--require-isolated-container", action="store_true")
     p_sign.add_argument("--key-id", required=True)
     p_sign.add_argument("--private-key", required=True)
-    p_sign.add_argument("--out", required=True, help="Output path for signed scope.json.")
+    p_sign.add_argument("--out", required=True)
     p_sign.set_defaults(func=_cmd_sign_scope)
 
     p_vscope = subparsers.add_parser("verify-scope", help="Verify ECDSA P-256 signature on a scope.json file.")
@@ -258,7 +336,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_camp.add_argument("--correlation-id", default=None)
     p_camp.add_argument("--audit-log", default="logs/cli_guard_audit.jsonl")
     p_camp.add_argument("--ops-log", default="logs/cli_python_ops.jsonl")
+    p_camp.add_argument("--db-path", default="logs/campaigns.sqlite3")
+    p_camp.add_argument("--sarif-out", default=None)
+    p_camp.add_argument("--md-out", default=None)
     p_camp.set_defaults(func=_cmd_run_campaign)
+
+    p_list = subparsers.add_parser("list-campaigns", help="List persisted campaigns from the SQLite WAL ledger.")
+    p_list.add_argument("--db-path", default="logs/campaigns.sqlite3")
+    p_list.add_argument("--limit", type=int, default=50)
+    p_list.set_defaults(func=_cmd_list_campaigns)
+
+    p_exp = subparsers.add_parser("export-report", help="Export SARIF v2.1.0 and/or Markdown reports for a stored campaign.")
+    p_exp.add_argument("--correlation-id", required=True)
+    p_exp.add_argument("--db-path", default="logs/campaigns.sqlite3")
+    p_exp.add_argument("--sarif-out", default=None)
+    p_exp.add_argument("--md-out", default=None)
+    p_exp.set_defaults(func=_cmd_export_report)
 
     p_rt = subparsers.add_parser("redteam-bench", help="Run the 6-vector adversarial security benchmark.")
     p_rt.set_defaults(func=_cmd_redteam_bench)

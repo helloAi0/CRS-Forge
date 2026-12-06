@@ -181,3 +181,26 @@ class CampaignResponseModel(BaseModel):
     guard_rejections_count: int
     findings: list[dict[str, Any]]
     staged_patches: list[dict[str, Any]]
+
+
+class CampaignSummaryModel(BaseModel):
+    """Persisted campaign summary returned by GET /api/v1/campaigns."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    correlation_id: str
+    created_at_utc: str
+    operator_id: str
+    project_id: str
+    trust_zone: str
+    status: str
+    safety_audit_passed: bool
+    audit_chain_valid: bool
+    ast_findings_count: int
+    dependency_findings_count: int
+    orchestrator_findings_count: int
+    validated_findings_count: int
+    staged_patches_count: int
+    verified_patches_count: int
+    guard_rejections_count: int
+    report_sha256: str

@@ -110,6 +110,8 @@ def build_and_sign_scope(
     now_utc: Optional[datetime] = None,
 ) -> dict[str, Any]:
     """Builds a canonical CRS-Forge scope object and signs it with ECDSA P-256 + SHA-256."""
+    if len(scope_id.strip()) < 16:
+        raise ValueError("scope_id must be at least 16 characters (e.g., 'scope-proj-20261206').")
     if not allowed_targets:
         raise ValueError("allowed_targets must contain at least one path or target.")
     if not allowed_operations:
