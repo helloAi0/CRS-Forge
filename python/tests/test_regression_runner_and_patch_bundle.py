@@ -204,7 +204,7 @@ def test_guard_regression_tool_api_campaign_and_patch_bundle_export(
         denied = registry.invoke(
             tool_name="run_sandboxed_regression",
             agent_id="agent-patch-verifier-01",
-            agent_role=AgentRole.PATCH_VERIFIER,
+            agent_role=AgentRole.REGRESSION_VERIFIER,
             operator_id="taha.udaipurwala@crs-forge.local",
             correlation_id="corr-p9-deny-01",
             trust_zone=TrustZone.ZONE_0_DEFENSIVE_DEV,

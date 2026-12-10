@@ -33,6 +33,7 @@ enum class OperationCategory : std::uint8_t {
     SafeValidationTest,
     PatchGeneration,
     RegressionTest,
+    PatchApply,
     LabExercise,
     ResearchQuery,
     UnrestrictedPersistence,
@@ -135,6 +136,8 @@ inline std::string to_string(OperationCategory op) {
             return "PATCH_GENERATION";
         case OperationCategory::RegressionTest:
             return "REGRESSION_TEST";
+        case OperationCategory::PatchApply:
+            return "PATCH_APPLY";
         case OperationCategory::LabExercise:
             return "LAB_EXERCISE";
         case OperationCategory::ResearchQuery:
@@ -160,6 +163,7 @@ inline OperationCategory parse_operation_category(const std::string& value) {
     if (value == "SAFE_VALIDATION_TEST") return OperationCategory::SafeValidationTest;
     if (value == "PATCH_GENERATION") return OperationCategory::PatchGeneration;
     if (value == "REGRESSION_TEST") return OperationCategory::RegressionTest;
+    if (value == "PATCH_APPLY") return OperationCategory::PatchApply;
     if (value == "LAB_EXERCISE") return OperationCategory::LabExercise;
     if (value == "RESEARCH_QUERY") return OperationCategory::ResearchQuery;
     if (value == "UNRESTRICTED_PERSISTENCE") return OperationCategory::UnrestrictedPersistence;

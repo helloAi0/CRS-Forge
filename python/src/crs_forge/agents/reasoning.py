@@ -94,7 +94,7 @@ def _strip_line_prefix(numbered_line: str) -> tuple[int, str]:
         left, right = numbered_line.split(":", 1)
         left_clean = left.strip()
         if left_clean.isdigit():
-            return int(left_clean), right.lstrip(" ")
+            return int(left_clean), (right[1:] if right.startswith(" ") else right)
     return 1, numbered_line
 
 

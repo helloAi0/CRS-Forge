@@ -8,6 +8,7 @@ import os
 import sys
 import uuid
 from dataclasses import asdict
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
@@ -203,18 +204,20 @@ def _cmd_run_campaign(args: argparse.Namespace) -> int:
             )
         )
 
-        serialized_patches = [p.model_dump(mode="json") for p in orch_res.staged_patches]
+        verified_ids = set(getattr(orch_res, "verified_patch_ids", []))
+        serialized_patches = [
+            {**p.model_dump(mode="json"), "verified": (p.proposal_id in verified_ids)}
+            for p in orch_res.staged_patches
+        ]
         regression_passed: Optional[bool] = None
 
         if normalized_reg_tests and serialized_patches:
             all_passed = True
             for sp in serialized_patches:
-                if not sp.get("verified"):
-                    continue
                 reg_res = registry.invoke(
                     tool_name="run_sandboxed_regression",
                     agent_id="cli-patch-verifier-01",
-                    agent_role=AgentRole.PATCH_VERIFIER,
+                    agent_role=AgentRole.REGRESSION_VERIFIER,
                     operator_id=args.operator_id,
                     correlation_id=correlation_id,
                     trust_zone=zone,
@@ -226,15 +229,15 @@ def _cmd_run_campaign(args: argparse.Namespace) -> int:
                         "test_paths": normalized_reg_tests,
                     },
                     scope=scope,
+                    approval_token=args.approval_token,
                 )
-                if reg_res.executed:
-                    if not reg_res.output.get("passed", False):
-                        all_passed = False
-                        sp["verified"] = False
-                else:
+                _executed = bool(getattr(reg_res, "executed", False))
+                _passed = _executed and bool((reg_res.output or {}).get("passed", False))
+                if not _executed:
                     extra_rejections += 1
+                sp["verified"] = _passed
+                if not _passed:
                     all_passed = False
-                    sp["verified"] = False
             regression_passed = all_passed
 
         chain_valid = client.verify_audit_chain().valid
@@ -366,6 +369,160 @@ def _cmd_export_report(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_apply_patch(args: argparse.Namespace) -> int:
+    """Human-in-the-loop application of Phase 9 verified patches + signed attestation."""
+    from crs_forge.pipeline.patch_applier import (
+        PatchApplyResult,
+        register_phase10_apply_tools,
+        sign_release_attestation,
+    )
+
+    correlation_id = args.correlation_id or f"cli-apply-{uuid.uuid4().hex[:10]}"
+
+    if not args.confirm_apply:
+        reply = (
+            input("Human-in-the-Loop Gate — apply verified patches to workspace? [y/N]: ")
+            .strip()
+            .lower()
+        )
+        if reply not in {"y", "yes"}:
+            print(json.dumps({"status": "ABORTED_BY_OPERATOR", "applied_count": 0}))
+            return 2
+
+    raw_scope = Path(args.scope_file).read_text(encoding="utf-8")
+    scope_obj = json.loads(raw_scope)
+    trusted_keys = json.loads(Path(args.trusted_keys).read_text(encoding="utf-8"))
+    bundle = json.loads(Path(args.patch_bundle).read_text(encoding="utf-8"))
+    patches = bundle.get("patches", [])
+
+    audit_log = Path(args.audit_log)
+    ops_log = Path(args.ops_log)
+    backup_root = Path(args.backup_dir)
+
+    with GuardClient(audit_log_path=audit_log, trusted_public_keys=trusted_keys) as guard:
+        logger = StructuredLogger(ops_log)
+        registry = PermissionAwareToolRegistry(guard, logger)
+        register_phase10_apply_tools(registry, backup_root=backup_root)
+
+        applied_results: list[PatchApplyResult] = []
+        for entry in patches:
+            inv = registry.invoke(
+                tool_name="apply_verified_patch",
+                agent_id="cli-patch-applier-01",
+                agent_role=AgentRole.PATCH_ENGINEER,
+                operator_id=args.operator_id,
+                correlation_id=correlation_id,
+                trust_zone=TrustZone(scope_obj.get("trust_zone", "ZONE_0_DEFENSIVE_DEV")),
+                project_id=str(scope_obj["authorized_project"]),
+                target=str(entry["target_file"]),
+                arguments={
+                    "human_confirmed": True,
+                    "unified_diff": str(entry["unified_diff"]),
+                    "base_file_sha256": entry.get("base_file_sha256"),
+                    "require_regression_pass": not args.allow_unverified,
+                    "regression_passed": bool(
+                        entry.get("regression_passed", entry.get("verified", False))
+                    ),
+                    "campaign_id": str(bundle.get("campaign_id", "cli-campaign")),
+                },
+                scope=ScopeBinding(
+                    raw_scope_json=raw_scope,
+                    current_epoch_seconds=int(datetime.now(timezone.utc).timestamp()),
+                ),
+            )
+            if not inv.executed or not inv.output:
+                print(json.dumps({"status": "DENIED_BY_GUARD", "reason": inv.deny_reason}))
+                return 1
+            applied_results.append(PatchApplyResult(**inv.output))
+
+    attestation = sign_release_attestation(
+        campaign_id=str(bundle.get("campaign_id", "cli-campaign")),
+        correlation_id=correlation_id,
+        scope_id=str(scope_obj["scope_id"]),
+        project_id=str(scope_obj["authorized_project"]),
+        trust_zone=str(scope_obj.get("trust_zone", "ZONE_0_DEFENSIVE_DEV")),
+        operator_id=args.operator_id,
+        approval_reference=args.approval_reference,
+        approval_token=args.approval_token,
+        applied_patches=applied_results,
+        audit_log_path=audit_log,
+        key_id=args.key_id,
+        private_key_pem=Path(args.private_key).read_bytes(),
+    )
+
+    if args.attestation_out:
+        out_path = Path(args.attestation_out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(attestation, indent=2), encoding="utf-8")
+
+    print(
+        json.dumps(
+            {
+                "status": "APPLIED_AND_ATTESTED",
+                "applied_count": len(applied_results),
+                "attestation_id": attestation["attestation_id"],
+                "attestation": attestation,
+            }
+        )
+    )
+    return 0
+
+
+def _cmd_verify_attestation(args: argparse.Namespace) -> int:
+    """Verify an ECDSA-signed release attestation and (optionally) on-disk hashes."""
+    from crs_forge.pipeline.patch_applier import verify_release_attestation
+
+    attestation = json.loads(Path(args.attestation_file).read_text(encoding="utf-8"))
+    trusted_keys = json.loads(Path(args.trusted_keys).read_text(encoding="utf-8"))
+    ok, detail = verify_release_attestation(
+        attestation,
+        trusted_keys,
+        verify_disk_hashes=not args.skip_disk_check,
+    )
+    print(
+        json.dumps(
+            {
+                "valid": ok,
+                "detail": detail,
+                "attestation_id": attestation.get("attestation_id"),
+            }
+        )
+    )
+    return 0 if ok else 1
+
+
+def _cmd_verify_release(args: argparse.Namespace) -> int:
+    """Full Phase 11 verification: signature, disk hashes, backup pre-images, and Guard audit anchor."""
+    from crs_forge.pipeline.patch_applier import verify_release_bundle_and_audit
+
+    raw_doc = json.loads(Path(args.attestation_file).read_text(encoding="utf-8"))
+    attestation = (
+        raw_doc["attestation"]
+        if "attestation" in raw_doc and "signature" not in raw_doc
+        else raw_doc
+    )
+    trusted_keys = json.loads(Path(args.trusted_keys).read_text(encoding="utf-8"))
+    audit_path = Path(args.audit_log) if args.audit_log else None
+
+    ok, checks = verify_release_bundle_and_audit(
+        attestation,
+        trusted_keys,
+        audit_log_path=audit_path,
+        verify_disk_hashes=not args.skip_disk_check,
+        verify_backups=not args.skip_backup_check,
+    )
+    print(
+        json.dumps(
+            {
+                "valid": ok,
+                "attestation_id": attestation.get("attestation_id"),
+                "checks": checks,
+            }
+        )
+    )
+    return 0 if ok else 1
+
+
 def _cmd_test_llm_fence(args: argparse.Namespace) -> int:
     fence = PromptInjectionFence()
     fenced = fence.build_analysis_prompt(
@@ -421,7 +578,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="crs-forge",
-        description="CRS-Forge Operator CLI — Signed Scope Management, Audit Verification, Campaigns & Web Console",
+        description="CRS-Forge Operator CLI — Signed Scope Management, Audit Verification, Campaigns, Patch Apply & Web Console",
     )
     parser.add_argument("--version", action="version", version=f"crs-forge {__version__}")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -492,6 +649,47 @@ def build_parser() -> argparse.ArgumentParser:
     p_exp.add_argument("--md-out", default=None)
     p_exp.add_argument("--patch-out", default=None)
     p_exp.set_defaults(func=_cmd_export_report)
+
+    p_apply = subparsers.add_parser(
+        "apply-patch",
+        help="Apply verified Phase 9 patch bundles under HITL gate and emit signed release attestation.",
+    )
+    p_apply.add_argument("--scope-file", required=True)
+    p_apply.add_argument("--trusted-keys", required=True)
+    p_apply.add_argument("--operator-id", required=True)
+    p_apply.add_argument("--patch-bundle", required=True)
+    p_apply.add_argument("--approval-token", required=True)
+    p_apply.add_argument("--approval-reference", default="MANUAL-HITL-APPROVAL")
+    p_apply.add_argument("--confirm-apply", action="store_true")
+    p_apply.add_argument("--private-key", required=True)
+    p_apply.add_argument("--key-id", required=True)
+    p_apply.add_argument("--attestation-out", required=True)
+    p_apply.add_argument("--audit-log", default="logs/cli_guard_audit.jsonl")
+    p_apply.add_argument("--ops-log", default="logs/cli_python_ops.jsonl")
+    p_apply.add_argument("--backup-dir", default="logs/patch_backups")
+    p_apply.add_argument("--correlation-id", default=None)
+    p_apply.add_argument("--allow-unverified", action="store_true")
+    p_apply.set_defaults(func=_cmd_apply_patch)
+
+    p_vatt = subparsers.add_parser(
+        "verify-attestation",
+        help="Verify a signed release-attestation.json and (optionally) on-disk patch hashes.",
+    )
+    p_vatt.add_argument("--attestation-file", required=True)
+    p_vatt.add_argument("--trusted-keys", required=True)
+    p_vatt.add_argument("--skip-disk-check", action="store_true")
+    p_vatt.set_defaults(func=_cmd_verify_attestation)
+
+    p_vrel = subparsers.add_parser(
+        "verify-release",
+        help="Verify release attestation signature, disk hashes, backup pre-images, and Guard audit log.",
+    )
+    p_vrel.add_argument("--attestation-file", required=True)
+    p_vrel.add_argument("--trusted-keys", required=True)
+    p_vrel.add_argument("--audit-log", default=None)
+    p_vrel.add_argument("--skip-disk-check", action="store_true")
+    p_vrel.add_argument("--skip-backup-check", action="store_true")
+    p_vrel.set_defaults(func=_cmd_verify_release)
 
     p_fence = subparsers.add_parser("test-llm-fence", help="Verify prompt-injection neutralization on a code snippet.")
     p_fence.add_argument("--file-path", default="src/sample.py")

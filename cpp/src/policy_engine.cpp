@@ -89,6 +89,7 @@ ApprovalTier PolicyEngine::determine_required_tier(
                     return ApprovalTier::Tier0_ReadOnly;
                 case OperationCategory::SafeValidationTest:
                 case OperationCategory::RegressionTest:
+        case OperationCategory::PatchApply:
                     return ApprovalTier::Tier1_NonDestructiveValidation;
                 case OperationCategory::PatchGeneration:
                     return ApprovalTier::Tier2_CodeModification;
@@ -104,6 +105,7 @@ ApprovalTier PolicyEngine::determine_required_tier(
                     return ApprovalTier::Tier0_ReadOnly;
                 case OperationCategory::SafeValidationTest:
                 case OperationCategory::RegressionTest:
+        case OperationCategory::PatchApply:
                 case OperationCategory::LabExercise:
                     return ApprovalTier::Tier1_NonDestructiveValidation;
                 case OperationCategory::PatchGeneration:
@@ -120,6 +122,7 @@ ApprovalTier PolicyEngine::determine_required_tier(
                     return ApprovalTier::Tier0_ReadOnly;
                 case OperationCategory::SafeValidationTest:
                 case OperationCategory::RegressionTest:
+        case OperationCategory::PatchApply:
                     return ApprovalTier::Tier2_CodeModification;
                 case OperationCategory::PatchGeneration:
                     return ApprovalTier::Tier3_SensitiveOperation;

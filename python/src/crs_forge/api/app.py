@@ -11,6 +11,7 @@ from typing import Any, AsyncIterator, Mapping, Optional
 
 from fastapi import FastAPI, HTTPException, Request, status
 from fastapi.responses import HTMLResponse, JSONResponse
+from pydantic import BaseModel, Field
 
 from crs_forge import __version__
 from crs_forge.agents import CampaignRequest, MultiAgentOrchestrator
@@ -36,6 +37,7 @@ from crs_forge.models.guard_contracts import (
     HealthResponseModel,
     PatchBundleResponseModel,
     RunCampaignRequestModel,
+    TrustZone,
 )
 from crs_forge.pipeline import (
     discover_workspace_targets,
@@ -46,6 +48,37 @@ from crs_forge.reporting import build_verified_patch_bundle
 from crs_forge.storage import CampaignStore
 from crs_forge.telemetry.structured_logger import StructuredLogger
 from crs_forge.tools import PermissionAwareToolRegistry, ScopeBinding
+
+
+# ---------------------------------------------------------------------------
+# Phase 10 — HITL patch application & release attestation request models
+# ---------------------------------------------------------------------------
+
+
+class PatchApplyRequest(BaseModel):
+    """Request body for POST /api/v1/patches/apply (human-confirmed)."""
+
+    correlation_id: str
+    operator_id: str
+    trust_zone: TrustZone = TrustZone.ZONE_0_DEFENSIVE_DEV
+    project_id: str
+    raw_scope_json: str
+    current_epoch_seconds: int
+    approval_token: str
+    approval_reference: str = "API-HITL-APPROVAL"
+    human_confirmed: bool = False
+    campaign_id: str
+    patches: list[dict[str, Any]] = Field(default_factory=list)
+    signing_key_id: str
+    signing_private_key_pem: str
+
+
+class AttestationVerifyRequest(BaseModel):
+    """Request body for POST /api/v1/attestations/verify."""
+
+    attestation: dict[str, Any]
+    verify_disk_hashes: bool = True
+    trusted_keys: Optional[dict[str, str]] = None
 
 
 def _load_trusted_keys_from_env() -> dict[str, str]:
@@ -112,6 +145,7 @@ def create_app(
         or os.environ.get("CRS_CAMPAIGN_DB_PATH")
         or (resolved_audit_path.parent / "campaigns.sqlite3")
     )
+    resolved_backup_dir = resolved_audit_path.parent / "patch_backups"
     resolved_keys = (
         dict(trusted_public_keys)
         if trusted_public_keys is not None
@@ -146,6 +180,8 @@ def create_app(
         application.state.guard_init_error = init_error
         application.state.structured_logger = logger
         application.state.campaign_store = store
+        application.state.trusted_public_keys = dict(resolved_keys)
+        application.state.patch_backup_dir = resolved_backup_dir
         try:
             yield
         finally:
@@ -378,19 +414,21 @@ def create_app(
                 detail=f"Fail-closed LLM reasoning failure: {exc}",
             ) from exc
 
-        serialized_patches = [p.model_dump(mode="json") for p in orch_res.staged_patches]
+        verified_ids = set(getattr(orch_res, "verified_patch_ids", []))
+        serialized_patches = [
+            {**p.model_dump(mode="json"), "verified": (p.proposal_id in verified_ids)}
+            for p in orch_res.staged_patches
+        ]
         regression_results: list[dict[str, Any]] = []
         regression_passed: Optional[bool] = None
 
         if payload.regression_test_paths and serialized_patches:
             all_passed = True
             for sp in serialized_patches:
-                if not sp.get("verified"):
-                    continue
                 reg_res = registry.invoke(
                     tool_name="run_sandboxed_regression",
                     agent_id="agent-patch-verifier-01",
-                    agent_role=AgentRole.PATCH_VERIFIER,
+                    agent_role=AgentRole.REGRESSION_VERIFIER,
                     operator_id=payload.operator_id,
                     correlation_id=payload.correlation_id,
                     trust_zone=payload.trust_zone,
@@ -402,16 +440,17 @@ def create_app(
                         "test_paths": list(payload.regression_test_paths),
                     },
                     scope=scope,
+                    approval_token=payload.approval_token,
                 )
-                if reg_res.executed:
+                _executed = bool(getattr(reg_res, "executed", False))
+                _passed = _executed and bool((reg_res.output or {}).get("passed", False))
+                if _executed and reg_res.output is not None:
                     regression_results.append(reg_res.output)
-                    if not reg_res.output.get("passed", False):
-                        all_passed = False
-                        sp["verified"] = False
                 else:
                     extra_rejections += 1
+                sp["verified"] = _passed
+                if not _passed:
                     all_passed = False
-                    sp["verified"] = False
             regression_passed = all_passed if regression_results else False
 
         verified_count = sum(1 for sp in serialized_patches if sp.get("verified"))
@@ -523,6 +562,169 @@ def create_app(
             findings=rec.findings,
         )
         return JSONResponse(status_code=status.HTTP_200_OK, content=bundle.to_dict())
+
+    # ------------------------------------------------------------------
+    # Phase 10 — Human-in-the-loop patch application & attestation verify
+    # ------------------------------------------------------------------
+
+    @application.post("/api/v1/patches/apply")
+    def apply_verified_patches_endpoint(payload: PatchApplyRequest, req: Request) -> JSONResponse:
+        """Apply a bundle of Guard-verified patches after explicit HITL confirmation."""
+        from crs_forge.pipeline.patch_applier import (
+            PatchApplyResult,
+            register_phase10_apply_tools,
+            sign_release_attestation,
+        )
+
+        if not payload.human_confirmed:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="human_confirmed=True is required to apply patches.",
+            )
+        if not payload.patches:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="patches[] must contain at least one patch entry.",
+            )
+
+        try:
+            scope_obj = json.loads(payload.raw_scope_json)
+        except json.JSONDecodeError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"raw_scope_json is not valid JSON: {exc}",
+            ) from exc
+
+        client = _get_guard_client(req)
+        logger: StructuredLogger = req.app.state.structured_logger
+        backup_root: Path = getattr(req.app.state, "patch_backup_dir", resolved_backup_dir)
+        backup_root.mkdir(parents=True, exist_ok=True)
+
+        registry = PermissionAwareToolRegistry(client, logger)
+        register_phase10_apply_tools(registry, backup_root=backup_root)
+
+        applied_results: list[PatchApplyResult] = []
+        for idx, entry in enumerate(payload.patches):
+            target = entry.get("target_file")
+            unified_diff = entry.get("unified_diff")
+            if not target or not unified_diff:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"patches[{idx}] is missing required 'target_file' and/or 'unified_diff'.",
+                )
+
+            inv = registry.invoke(
+                tool_name="apply_verified_patch",
+                agent_id="api-patch-applier-01",
+                agent_role=AgentRole.PATCH_ENGINEER,
+                operator_id=payload.operator_id,
+                correlation_id=payload.correlation_id,
+                trust_zone=payload.trust_zone,
+                project_id=payload.project_id,
+                target=str(target),
+                arguments={
+                    "human_confirmed": True,
+                    "unified_diff": str(unified_diff),
+                    "base_file_sha256": entry.get("base_file_sha256"),
+                    "require_regression_pass": True,
+                    "regression_passed": bool(
+                        entry.get("regression_passed", entry.get("verified", False))
+                    ),
+                    "campaign_id": payload.campaign_id,
+                },
+                scope=ScopeBinding(
+                    raw_scope_json=payload.raw_scope_json,
+                    current_epoch_seconds=payload.current_epoch_seconds,
+                ),
+            )
+            if not inv.allowed or inv.output is None:
+                logger.log_event(
+                    event_type="patch_apply_denied",
+                    level="WARNING",
+                    correlation_id=payload.correlation_id,
+                    details={
+                        "target_file": str(target),
+                        "deny_reason": inv.deny_reason,
+                    },
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=f"Guard denied patch application for '{target}': {inv.deny_reason}",
+                )
+            applied_results.append(PatchApplyResult(**inv.output))
+
+        try:
+            attestation = sign_release_attestation(
+                campaign_id=payload.campaign_id,
+                correlation_id=payload.correlation_id,
+                scope_id=str(scope_obj["scope_id"]),
+                project_id=payload.project_id,
+                trust_zone=payload.trust_zone.value,
+                operator_id=payload.operator_id,
+                approval_reference=payload.approval_reference,
+                approval_token=payload.approval_token,
+                applied_patches=applied_results,
+                audit_log_path=resolved_audit_path,
+                key_id=payload.signing_key_id,
+                private_key_pem=payload.signing_private_key_pem.encode("utf-8"),
+            )
+        except KeyError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"raw_scope_json missing required field: {exc}",
+            ) from exc
+
+        logger.log_event(
+            event_type="patch_apply_attested",
+            level="INFO",
+            correlation_id=payload.correlation_id,
+            details={
+                "applied_count": len(applied_results),
+                "attestation_id": attestation.get("attestation_id"),
+                "campaign_id": payload.campaign_id,
+            },
+        )
+
+        return JSONResponse(
+            status_code=status.HTTP_200_OK,
+            content={
+                "status": "APPLIED_AND_ATTESTED",
+                "applied_count": len(applied_results),
+                "attestation_id": attestation.get("attestation_id"),
+                "attestation": attestation,
+            },
+        )
+
+    @application.post("/api/v1/attestations/verify")
+    def verify_attestation_endpoint(payload: AttestationVerifyRequest, req: Request) -> JSONResponse:
+        """Verify an ECDSA-signed release attestation (optionally against on-disk hashes)."""
+        from crs_forge.pipeline.patch_applier import verify_release_attestation
+
+        trusted_keys = (
+            payload.trusted_keys
+            if payload.trusted_keys is not None
+            else getattr(req.app.state, "trusted_public_keys", resolved_keys)
+        )
+        if not trusted_keys:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="No trusted keys configured and none supplied in the request body.",
+            )
+
+        ok, detail = verify_release_attestation(
+            payload.attestation,
+            trusted_keys,
+            verify_disk_hashes=payload.verify_disk_hashes,
+        )
+
+        return JSONResponse(
+            status_code=status.HTTP_200_OK if ok else status.HTTP_409_CONFLICT,
+            content={
+                "valid": ok,
+                "detail": detail,
+                "attestation_id": payload.attestation.get("attestation_id"),
+            },
+        )
 
     return application
 

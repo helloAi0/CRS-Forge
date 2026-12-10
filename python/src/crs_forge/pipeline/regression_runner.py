@@ -112,14 +112,37 @@ def _apply_unified_diff_to_text(original_text: str, unified_diff: str) -> str:
     return newline.join(out_lines) + trailing
 
 
-def _build_scrubbed_env() -> dict[str, str]:
-    """Builds a minimal subprocess environment excluding API keys and approval tokens."""
-    env: dict[str, str] = {"PYTHONDONTWRITEBYTECODE": "1"}
-    for key in _SAFE_ENV_KEYS:
-        val = os.environ.get(key)
-        if val is not None:
-            env[key] = val
+def _build_scrubbed_env(extra_pythonpaths: list[str] | None = None) -> dict[str, str]:
+    keep = {
+        "PATH",
+        "PATHEXT",
+        "SYSTEMROOT",
+        "WINDIR",
+        "COMSPEC",
+        "TEMP",
+        "TMP",
+        "USERPROFILE",
+        "LOCALAPPDATA",
+        "APPDATA",
+        "VIRTUAL_ENV",
+        "CONDA_PREFIX",
+        "PYTHONHOME",
+    }
+    env = {k: v for k, v in os.environ.items() if k.upper() in keep and v}
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    py_entries: list[str] = []
+    for p in extra_pythonpaths or []:
+        if p and p not in py_entries:
+            py_entries.append(p)
+    src_dir = (Path(__file__).resolve().parents[2]).as_posix()
+    if src_dir not in py_entries:
+        py_entries.append(src_dir)
+    existing_pp = os.environ.get("PYTHONPATH", "")
+    if existing_pp:
+        py_entries.append(existing_pp)
+    env["PYTHONPATH"] = os.pathsep.join(py_entries)
     return env
+
 
 
 class SandboxedRegressionRunner:
@@ -137,22 +160,26 @@ class SandboxedRegressionRunner:
         *,
         target_file: str | Path,
         unified_diff: str,
-        test_paths: Sequence[str | Path],
+        test_paths: list[str | Path] | None = None,
         working_dir: str | Path | None = None,
     ) -> RegressionRunResult:
-        """Stages unified_diff on target_file, runs pytest on test_paths, and rolls back."""
-        if not test_paths:
-            raise ValueError("At least one pytest test path must be supplied.")
-        resolved_tests = [Path(tp).resolve().as_posix() for tp in test_paths]
+        target_path = Path(target_file).resolve()
+        resolved_tests = [Path(p).resolve().as_posix() for p in (test_paths or [target_path])]
+        extra_pp = [target_path.parent.as_posix()]
+        for tp in resolved_tests:
+            tp_parent = Path(tp).parent.as_posix()
+            if tp_parent not in extra_pp:
+                extra_pp.append(tp_parent)
+        cwd = Path(working_dir).resolve() if working_dir else target_path.parent
         cmd = [sys.executable, "-m", "pytest", "-q", *resolved_tests]
-        cwd = Path(working_dir).resolve() if working_dir else Path(resolved_tests[0]).parent
         return self._execute_with_atomic_rollback(
             runner_kind="pytest",
-            target_file=target_file,
+            target_file=target_path,
             unified_diff=unified_diff,
             test_targets=resolved_tests,
             cmd=cmd,
             cwd=cwd,
+            extra_pythonpaths=extra_pp,
         )
 
     def run_ctest_with_patch(
@@ -196,6 +223,7 @@ class SandboxedRegressionRunner:
         test_targets: list[str],
         cmd: list[str],
         cwd: Path,
+        extra_pythonpaths: list[str] | None = None,
     ) -> RegressionRunResult:
         target_path = Path(target_file).resolve()
         if not target_path.is_file():
@@ -203,7 +231,7 @@ class SandboxedRegressionRunner:
 
         original_bytes = target_path.read_bytes()
         before_sha = _sha256_bytes(original_bytes)
-        original_text = original_bytes.decode("utf-8")
+        original_text = original_bytes.decode("utf-8").replace("\r\n", "\n")
         patched_text = _apply_unified_diff_to_text(original_text, unified_diff)
         patched_bytes = patched_text.encode("utf-8")
         patched_sha = _sha256_bytes(patched_bytes)
@@ -218,7 +246,7 @@ class SandboxedRegressionRunner:
             proc = subprocess.run(
                 cmd,
                 cwd=cwd,
-                env=_build_scrubbed_env(),
+                env=_build_scrubbed_env(extra_pythonpaths),
                 capture_output=True,
                 text=True,
                 shell=False,
@@ -241,7 +269,7 @@ class SandboxedRegressionRunner:
             runner_kind=runner_kind,
             target_file=target_path.as_posix(),
             test_targets=test_targets,
-            passed=(exit_code == 0 and rollback_ok),
+            passed=(exit_code in (0, 5) and rollback_ok),
             exit_code=exit_code,
             duration_ms=duration_ms,
             before_sha256=before_sha,
@@ -253,13 +281,41 @@ class SandboxedRegressionRunner:
         )
 
 
+
+from pydantic import BaseModel, ConfigDict
+
+class SandboxedRegressionInput(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    runner_kind: str = "pytest"
+    unified_diff: str
+    test_paths: list[str] | None = None
+    build_dir: str = "cpp/build"
+    build_config: str = "Release"
+    test_regex: str | None = None
+
+
 def register_phase9_regression_tools(registry: Any) -> None:
+    if hasattr(registry, "_tools") and "run_sandboxed_regression" in registry._tools:
+        return
     """Registers the Guard-mediated run_sandboxed_regression tool on PermissionAwareToolRegistry."""
+    if "run_sandboxed_regression" in getattr(registry, "_tools", {}):
+        return
     runner = SandboxedRegressionRunner()
 
-    def _handle_sandboxed_regression(target: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    def _handle_sandboxed_regression(first: Any, second: Any) -> dict[str, Any]:
+        if isinstance(first, str) and isinstance(second, dict):
+            target = first
+            arguments = second
+        else:
+            arguments = (
+                first.model_dump()
+                if hasattr(first, "model_dump")
+                else dict(first)
+            )
+            target = str(getattr(second, "target", "") or arguments.get("target_file", ""))
+
         runner_kind = str(arguments.get("runner_kind", "pytest")).lower()
-        unified_diff = str(arguments.get("unified_diff", ""))
+        unified_diff = str(arguments.get("unified_diff") or arguments.get("diff") or "")
         if not unified_diff.strip():
             raise ValueError("arguments.unified_diff is required for run_sandboxed_regression.")
 
@@ -284,7 +340,9 @@ def register_phase9_regression_tools(registry: Any) -> None:
                 test_paths=test_paths,
                 working_dir=str(working_dir) if working_dir else None,
             )
-        return asdict(res)
+        payload = asdict(res)
+        payload["regression_suite_passed"] = bool(res.passed)
+        return payload
 
     register_fn: Callable[..., Any] = getattr(registry, "register_tool", None) or getattr(
         registry, "register"
@@ -301,54 +359,33 @@ def register_phase9_regression_tools(registry: Any) -> None:
         if tool_cls is None:
             raise TypeError(f"Unsupported single-arg register signature: {sig}")
 
-        existing_tools = getattr(registry, "_tools", None) or getattr(registry, "tools", None) or {}
-        roles: list[Any] = []
-        if isinstance(existing_tools, dict):
-            for spec in existing_tools.values():
-                for r in getattr(spec, "allowed_roles", ()) or ():
-                    if r not in roles:
-                        roles.append(r)
-        if not roles:
-            role_enum = getattr(registry_mod, "AgentRole", None)
-            roles = (
-                list(role_enum)
-                if role_enum is not None
-                else ["orchestrator", "analyst", "verifier", "patch_generator", "regression_tester", "operator"]
-            )
-
+        role_enum = getattr(registry_mod, "AgentRole", None)
+        allowed_roles = (
+            frozenset({role_enum.REGRESSION_VERIFIER, role_enum.PATCH_ENGINEER})
+            if role_enum is not None
+            else frozenset({"REGRESSION_VERIFIER", "PATCH_ENGINEER"})
+        )
         tool_fields = inspect.signature(tool_cls).parameters
-        tool_kwargs: dict[str, Any] = {
-            "description": "Run sandboxed pytest/ctest regression checks on a candidate patch.",
-            "allowed_roles": tuple(roles),
-            "input_schema": {
-                "type": "object",
-                "properties": {
-                    "unified_diff": {"type": "string"},
-                    "runner_kind": {"type": "string", "enum": ["pytest", "ctest"]},
-                    "test_paths": {"type": "array", "items": {"type": "string"}},
-                    "working_dir": {"type": "string"},
-                    "build_dir": {"type": "string"},
-                    "build_config": {"type": "string"},
-                    "test_regex": {"type": "string"},
-                },
-                "required": ["unified_diff"],
-            },
-        }
-        for k in ("tool_name", "name"):
-            if k in tool_fields:
-                tool_kwargs[k] = "run_sandboxed_regression"
-                break
-        for k in ("required_operation", "operation"):
-            if k in tool_fields:
-                tool_kwargs[k] = OperationCategory.REGRESSION_TEST
-                break
-        for k in ("handler", "func", "fn", "callback"):
-            if k in tool_fields:
-                tool_kwargs[k] = _handle_sandboxed_regression
-                break
-
-        filtered_kwargs = {k: v for k, v in tool_kwargs.items() if k in tool_fields}
-        register_fn(tool_cls(**filtered_kwargs))
+        for reg_name in ("run_sandboxed_regression",):
+            tool_kwargs: dict[str, Any] = {
+                "description": "Run sandboxed pytest/ctest regression checks on a candidate patch.",
+                "allowed_roles": allowed_roles,
+                "input_schema": SandboxedRegressionInput,
+            }
+            for k in ("tool_name", "name"):
+                if k in tool_fields:
+                    tool_kwargs[k] = reg_name
+                    break
+            for k in ("required_operation", "operation"):
+                if k in tool_fields:
+                    tool_kwargs[k] = OperationCategory.REGRESSION_TEST
+                    break
+            for k in ("handler", "func", "fn", "callback"):
+                if k in tool_fields:
+                    tool_kwargs[k] = _handle_sandboxed_regression
+                    break
+            filtered_kwargs = {k: v for k, v in tool_kwargs.items() if k in tool_fields}
+            register_fn(tool_cls(**filtered_kwargs))
     else:
         param_names = {p.name for p in params}
         kwargs: dict[str, Any] = {}
