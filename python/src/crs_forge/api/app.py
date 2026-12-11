@@ -81,6 +81,135 @@ class AttestationVerifyRequest(BaseModel):
     trusted_keys: Optional[dict[str, str]] = None
 
 
+# ---------------------------------------------------------------------------
+# Phase 11 — Release verification & Guard-mediated rollback request models
+# ---------------------------------------------------------------------------
+
+
+class ReleaseVerifyRequest(BaseModel):
+    """Request body for POST /api/v1/releases/verify.
+
+    ``attestation_or_bundle`` may be either a raw signed release-attestation.json
+    or a full Phase 11 release bundle containing an ``attestation`` key.
+    """
+
+    attestation_or_bundle: dict[str, Any]
+    verify_disk_hashes: bool = True
+    verify_backups: bool = True
+    trusted_keys: Optional[dict[str, str]] = None
+
+
+class PatchRollbackRequest(BaseModel):
+    """Request body for POST /api/v1/patches/rollback (human-confirmed)."""
+
+    correlation_id: str
+    operator_id: str
+    trust_zone: TrustZone = TrustZone.ZONE_0_DEFENSIVE_DEV
+    project_id: str
+    raw_scope_json: str
+    current_epoch_seconds: int
+    approval_token: str
+    approval_reference: str = "API-ROLLBACK-APPROVAL"
+    human_confirmed: bool = False
+    force: bool = False
+    attestation: dict[str, Any]
+    signing_key_id: str
+    signing_private_key_pem: str
+
+
+# ---------------------------------------------------------------------------
+# Phase 12/13 — Scope governance & CI/CD security gate request models
+# ---------------------------------------------------------------------------
+
+
+class ScopeInspectRequest(BaseModel):
+    """Request body for POST /api/v1/governance/inspect-scope."""
+
+    raw_scope_json: str
+    operator_id: str = "governance-auditor@crs-forge.local"
+    approval_token: Optional[str] = None
+    eval_epoch_seconds: Optional[int] = None
+    warn_within_hours: int = 72
+
+
+class CiGateRequest(BaseModel):
+    """Request body for POST /api/v1/ci/gate.
+
+    Runs a scoped defensive campaign end-to-end and evaluates the CI security
+    gate against its outcome in a single call. Persists the campaign into the
+    SQLite ledger so it is queryable via /api/v1/campaigns.
+    """
+
+    correlation_id: str
+    operator_id: str
+    trust_zone: TrustZone = TrustZone.ZONE_0_DEFENSIVE_DEV
+    project_id: str
+    target_files: list[str]
+    raw_scope_json: str
+    current_epoch_seconds: int
+    approval_token: Optional[str] = None
+    fail_on_severity: str = "HIGH"
+    require_verified_patches: bool = True
+
+
+# ---------------------------------------------------------------------------
+# Phase 15 — Evidence verification & GitLab CI emitter request models
+# ---------------------------------------------------------------------------
+
+
+class VerifyEvidenceRequest(BaseModel):
+    """Request body for POST /api/v1/governance/verify-evidence."""
+
+    evidence_pack: dict[str, Any]
+
+
+class GitLabWorkflowRequest(BaseModel):
+    """Request body for POST /api/v1/ci/gitlab-workflow."""
+
+    project_id: str
+    workspace_dir: str = "."
+    fail_on_severity: str = "HIGH"
+
+
+# ---------------------------------------------------------------------------
+# Phase 16 — Policy-as-code, integrity watchdog & dashboard request models
+# ---------------------------------------------------------------------------
+
+
+class PolicyCheckRequest(BaseModel):
+    """Request body for POST /api/v1/governance/policy-check."""
+
+    policy_doc: dict[str, Any]
+    raw_scope_json: Optional[str] = None
+
+
+class VerifyIntegrityRequest(BaseModel):
+    """Request body for POST /api/v1/governance/verify-integrity."""
+
+    baseline_doc: dict[str, Any]
+    allow_audit_log_growth: bool = True
+
+
+# ---------------------------------------------------------------------------
+# Phase 17 — SIEM export, airgap verification & scope renewal request models
+# ---------------------------------------------------------------------------
+
+
+class VerifyAirgapRequest(BaseModel):
+    """Request body for POST /api/v1/governance/verify-airgap."""
+
+    bundle_zip_path: str
+
+
+class ProposeScopeRenewalRequest(BaseModel):
+    """Request body for POST /api/v1/governance/propose-renewal."""
+
+    raw_scope_json: str
+    new_scope_id: Optional[str] = None
+    ttl_days: int = 30
+    eval_epoch_seconds: Optional[int] = None
+
+
 def _load_trusted_keys_from_env() -> dict[str, str]:
     raw = os.environ.get("CRS_GUARD_TRUSTED_KEYS_JSON", "").strip()
     if not raw:
@@ -124,6 +253,20 @@ def _decision_to_response(result: GuardDecisionResult) -> JSONResponse:
     )
     http_code = status.HTTP_200_OK if result.is_allowed else status.HTTP_403_FORBIDDEN
     return JSONResponse(status_code=http_code, content=payload.model_dump())
+
+
+def _campaign_record_to_dict(record: Any) -> dict[str, Any]:
+    """Normalizes a CampaignRecord object (or raw dict) into a plain dict for gate logic."""
+    if isinstance(record, dict):
+        return dict(record)
+    return {
+        "status": getattr(record, "status", "UNKNOWN"),
+        "safety_audit_passed": getattr(record, "safety_audit_passed", False),
+        "audit_chain_valid": getattr(record, "audit_chain_valid", False),
+        "findings": getattr(record, "findings", []) or [],
+        "staged_patches_count": getattr(record, "staged_patches_count", 0),
+        "verified_patches_count": getattr(record, "verified_patches_count", 0),
+    }
 
 
 def create_app(
@@ -674,6 +817,11 @@ def create_app(
                 detail=f"raw_scope_json missing required field: {exc}",
             ) from exc
 
+        # Phase 12: persist lifecycle transition in the attestation ledger.
+        from crs_forge.pipeline.attestation_ledger import AttestationStore
+
+        AttestationStore(resolved_db_path).record_release_attestation(attestation)
+
         logger.log_event(
             event_type="patch_apply_attested",
             level="INFO",
@@ -725,6 +873,466 @@ def create_app(
                 "attestation_id": payload.attestation.get("attestation_id"),
             },
         )
+
+    # ------------------------------------------------------------------
+    # Phase 11 — Release bundle verification & Guard-mediated rollback
+    # ------------------------------------------------------------------
+
+    @application.post("/api/v1/releases/verify")
+    def verify_release_endpoint(payload: ReleaseVerifyRequest, req: Request) -> JSONResponse:
+        """Full Phase 11 verification: signature, disk hashes, backup pre-images, audit anchor."""
+        from crs_forge.pipeline.patch_applier import verify_release_bundle_and_audit
+
+        doc = payload.attestation_or_bundle
+        attestation = (
+            doc["attestation"]
+            if "attestation" in doc and "signature" not in doc
+            else doc
+        )
+
+        trusted_keys = (
+            payload.trusted_keys
+            if payload.trusted_keys is not None
+            else getattr(req.app.state, "trusted_public_keys", resolved_keys)
+        )
+        if not trusted_keys:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="No trusted keys configured and none supplied in the request body.",
+            )
+
+        ok, checks = verify_release_bundle_and_audit(
+            attestation,
+            trusted_keys,
+            audit_log_path=resolved_audit_path,
+            verify_disk_hashes=payload.verify_disk_hashes,
+            verify_backups=payload.verify_backups,
+        )
+
+        logger: StructuredLogger = req.app.state.structured_logger
+        logger.log_event(
+            event_type="release_verify",
+            level="INFO" if ok else "WARNING",
+            details={
+                "attestation_id": attestation.get("attestation_id"),
+                "valid": ok,
+                "checks": checks,
+            },
+        )
+
+        return JSONResponse(
+            status_code=status.HTTP_200_OK if ok else status.HTTP_409_CONFLICT,
+            content={
+                "valid": ok,
+                "attestation_id": attestation.get("attestation_id"),
+                "checks": checks,
+            },
+        )
+
+    @application.post("/api/v1/patches/rollback")
+    def rollback_patches_endpoint(payload: PatchRollbackRequest, req: Request) -> JSONResponse:
+        """Roll back attested patches to verified pre-image backups under Guard PATCH_APPLY policy."""
+        from crs_forge.pipeline.patch_applier import (
+            PatchRollbackResult,
+            register_phase11_rollback_tools,
+            sign_rollback_attestation,
+            verify_release_attestation,
+        )
+
+        if not payload.human_confirmed:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="human_confirmed=True is required for rollback.",
+            )
+
+        client = _get_guard_client(req)
+        logger: StructuredLogger = req.app.state.structured_logger
+
+        trusted_keys = getattr(req.app.state, "trusted_public_keys", resolved_keys)
+        if not trusted_keys:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="No trusted keys configured; cannot verify attestation before rollback.",
+            )
+
+        sig_ok, sig_msg = verify_release_attestation(
+            payload.attestation,
+            trusted_keys,
+            verify_disk_hashes=False,
+        )
+        if not sig_ok:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=sig_msg)
+
+        scope = ScopeBinding(
+            raw_scope_json=payload.raw_scope_json,
+            current_epoch_seconds=payload.current_epoch_seconds,
+        )
+        registry = PermissionAwareToolRegistry(client, logger)
+        register_phase11_rollback_tools(registry)
+
+        results: list[PatchRollbackResult] = []
+        for entry in payload.attestation.get("patch_manifest", []):
+            inv = registry.invoke(
+                tool_name="rollback_attested_patch",
+                agent_id="api-patch-rollback-01",
+                agent_role=AgentRole.PATCH_ENGINEER,
+                operator_id=payload.operator_id,
+                correlation_id=payload.correlation_id,
+                trust_zone=payload.trust_zone,
+                project_id=payload.project_id,
+                target=str(entry["target_file"]),
+                arguments={
+                    "human_confirmed": True,
+                    "backup_file": str(entry["backup_file"]),
+                    "patched_file_sha256": str(entry["patched_file_sha256"]),
+                    "base_file_sha256": str(entry["base_file_sha256"]),
+                    "force": payload.force,
+                },
+                scope=scope,
+                approval_token=payload.approval_token,
+            )
+            if not getattr(inv, "executed", False) or inv.output is None:
+                logger.log_event(
+                    event_type="patch_rollback_denied",
+                    level="WARNING",
+                    correlation_id=payload.correlation_id,
+                    details={
+                        "target_file": str(entry["target_file"]),
+                        "deny_reason": getattr(inv, "deny_reason", "denied"),
+                    },
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=(
+                        f"Guard denied rollback for '{entry['target_file']}': "
+                        f"{getattr(inv, 'deny_reason', 'denied')}"
+                    ),
+                )
+            results.append(PatchRollbackResult(**inv.output))
+
+        rollback_att = sign_rollback_attestation(
+            original_attestation=payload.attestation,
+            rollback_results=results,
+            operator_id=payload.operator_id,
+            approval_reference=payload.approval_reference,
+            approval_token=payload.approval_token,
+            audit_log_path=resolved_audit_path,
+            key_id=payload.signing_key_id,
+            private_key_pem=payload.signing_private_key_pem.encode("utf-8"),
+        )
+
+        # Phase 12: persist lifecycle transition in the attestation ledger.
+        from crs_forge.pipeline.attestation_ledger import AttestationStore
+
+        AttestationStore(resolved_db_path).mark_attestation_rolled_back(
+            attestation_id=str(payload.attestation["attestation_id"]),
+            rollback_attestation=rollback_att,
+        )
+
+        logger.log_event(
+            event_type="patch_rollback_attested",
+            level="INFO",
+            correlation_id=payload.correlation_id,
+            details={
+                "rolled_back_count": len(results),
+                "rollback_id": rollback_att.get("rollback_id"),
+            },
+        )
+
+        return JSONResponse(
+            status_code=status.HTTP_200_OK,
+            content={
+                "status": "ROLLED_BACK_AND_ATTESTED",
+                "rolled_back_count": len(results),
+                "rollback_id": rollback_att.get("rollback_id"),
+                "rollback_attestation": rollback_att,
+            },
+        )
+
+    # ------------------------------------------------------------------
+    # Phase 12 — Release lifecycle ledger
+    # ------------------------------------------------------------------
+
+    @application.get("/api/v1/releases")
+    def list_releases_endpoint(
+        project_id: Optional[str] = None,
+        status: Optional[str] = None,
+        limit: int = 50,
+    ) -> JSONResponse:
+        """List attested releases and rollback status from the SQLite lifecycle ledger."""
+        from crs_forge.pipeline.attestation_ledger import AttestationStore
+
+        ledger = AttestationStore(resolved_db_path)
+        releases = ledger.list_attestations(
+            project_id=project_id,
+            status=status,
+            limit=limit,
+        )
+        return JSONResponse(
+            status_code=200,
+            content={"count": len(releases), "releases": releases},
+        )
+
+    @application.get("/api/v1/releases/{attestation_id}")
+    def get_release_endpoint(attestation_id: str) -> JSONResponse:
+        """Fetch a single attested release record (including rollback status) by ID."""
+        from crs_forge.pipeline.attestation_ledger import AttestationStore
+
+        ledger = AttestationStore(resolved_db_path)
+        record = ledger.get_attestation(attestation_id)
+        if record is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Attestation {attestation_id!r} not found.",
+            )
+        return JSONResponse(status_code=200, content=record)
+
+    # ------------------------------------------------------------------
+    # Phase 13 — Scope governance audit & CI/CD security gate
+    # ------------------------------------------------------------------
+
+    @application.post("/api/v1/governance/inspect-scope")
+    def inspect_scope_endpoint(payload: ScopeInspectRequest) -> dict[str, Any]:
+        """Audit a signed scope via the C++ Guard for signature, TTL, and exclusions."""
+        from crs_forge.pipeline.governance import inspect_signed_scope
+
+        report = inspect_signed_scope(
+            raw_scope_json=payload.raw_scope_json,
+            trusted_public_keys=resolved_keys,
+            audit_log_path=resolved_audit_path,
+            operator_id=payload.operator_id,
+            approval_token=payload.approval_token,
+            eval_epoch_seconds=payload.eval_epoch_seconds,
+            warn_within_hours=payload.warn_within_hours,
+        )
+        return report.to_dict()
+
+    @application.post("/api/v1/ci/gate")
+    def ci_gate_endpoint(payload: CiGateRequest, req: Request) -> dict[str, Any]:
+        """Run a scoped campaign and enforce the CI security gate on the outcome."""
+        from crs_forge.pipeline.attestation_ledger import evaluate_ci_gate
+
+        client = _get_guard_client(req)
+        logger: StructuredLogger = req.app.state.structured_logger
+        store: CampaignStore = req.app.state.campaign_store
+
+        scope = ScopeBinding(
+            raw_scope_json=payload.raw_scope_json,
+            current_epoch_seconds=payload.current_epoch_seconds,
+        )
+        registry = PermissionAwareToolRegistry(client, logger)
+        register_phase4_pipeline_tools(registry)
+        register_phase9_regression_tools(registry)
+
+        orchestrator = MultiAgentOrchestrator(registry, logger)
+        orch_res = orchestrator.run_campaign(
+            CampaignRequest(
+                correlation_id=payload.correlation_id,
+                operator_id=payload.operator_id,
+                trust_zone=payload.trust_zone,
+                project_id=payload.project_id,
+                target_files=payload.target_files,
+                scope=scope,
+                approval_token=payload.approval_token,
+            )
+        )
+        chain_ok = client.verify_audit_chain().valid
+
+        verified_ids = set(getattr(orch_res, "verified_patch_ids", []))
+        serialized_patches = [
+            {**p.model_dump(mode="json"), "verified": (p.proposal_id in verified_ids)}
+            for p in orch_res.staged_patches
+        ]
+        serialized_findings = [f.model_dump(mode="json") for f in orch_res.findings]
+        verified_count = sum(1 for sp in serialized_patches if sp.get("verified"))
+
+        store.save_campaign(
+            correlation_id=payload.correlation_id,
+            operator_id=payload.operator_id,
+            project_id=payload.project_id,
+            trust_zone=payload.trust_zone.value,
+            status=orch_res.status,
+            safety_audit_passed=orch_res.safety_audit_passed,
+            audit_chain_valid=chain_ok,
+            ast_findings_count=0,
+            dependency_findings_count=0,
+            orchestrator_findings_count=len(serialized_findings),
+            validated_findings_count=len(orch_res.validated_finding_ids),
+            staged_patches_count=len(serialized_patches),
+            verified_patches_count=verified_count,
+            guard_rejections_count=len(orch_res.guard_rejections),
+            findings=serialized_findings,
+            staged_patches=serialized_patches,
+        )
+
+        verdict = evaluate_ci_gate(
+            correlation_id=payload.correlation_id,
+            campaign_status=orch_res.status,
+            safety_audit_passed=orch_res.safety_audit_passed,
+            audit_chain_valid=chain_ok,
+            findings=serialized_findings,
+            staged_patches_count=len(serialized_patches),
+            verified_patches_count=verified_count,
+            regression_passed=None,
+            fail_on_severity=payload.fail_on_severity,
+            require_verified_patches=payload.require_verified_patches,
+        )
+        return verdict.to_dict()
+
+    # ------------------------------------------------------------------
+    # Phase 14 — Keyring & compliance posture
+    # ------------------------------------------------------------------
+
+    @application.get("/api/v1/governance/keyring")
+    def get_governance_keyring() -> JSONResponse:
+        """Return the set of currently trusted signing key ids."""
+        keys = resolved_keys
+        return JSONResponse(
+            status_code=200,
+            content={
+                "active_key_count": len(keys),
+                "active_key_ids": sorted(keys.keys()),
+            },
+        )
+
+    @application.get("/api/v1/governance/posture")
+    def get_governance_posture() -> JSONResponse:
+        """Generate a compliance posture report across Guard, scopes, keyring, and releases."""
+        from crs_forge.pipeline.keyring_governance import generate_compliance_posture_report
+
+        report = generate_compliance_posture_report(
+            trusted_public_keys=resolved_keys,
+            audit_log_path=resolved_audit_path,
+            db_path=resolved_db_path,
+            policy_path=None,
+        )
+        return JSONResponse(status_code=200, content=report.to_dict())
+
+    # ------------------------------------------------------------------
+    # Phase 15 — Evidence verification & GitLab CI emitter
+    # ------------------------------------------------------------------
+
+    @application.post("/api/v1/governance/verify-evidence")
+    def verify_evidence_endpoint(payload: VerifyEvidenceRequest) -> dict[str, Any]:
+        """Verify the ECDSA P-256 signature of a signed compliance evidence bundle."""
+        from crs_forge.pipeline.evidence_and_batch import verify_signed_evidence_pack
+
+        res = verify_signed_evidence_pack(
+            evidence_doc=payload.evidence_pack,
+            trusted_public_keys=resolved_keys,
+        )
+        return res.to_dict()
+
+    @application.post("/api/v1/ci/gitlab-workflow")
+    def gitlab_workflow_endpoint(payload: GitLabWorkflowRequest) -> dict[str, Any]:
+        """Render a hardened .gitlab-ci.yml pipeline wired to the crs-forge ci-gate subcommand."""
+        from crs_forge.pipeline.evidence_and_batch import render_gitlab_ci_workflow
+
+        yml = render_gitlab_ci_workflow(
+            project_id=payload.project_id,
+            workspace_dir=payload.workspace_dir,
+            fail_on_severity=payload.fail_on_severity,
+        )
+        return {
+            "project_id": payload.project_id,
+            "gitlab_ci_yaml": yml,
+        }
+
+    # ------------------------------------------------------------------
+    # Phase 16 — Policy-as-code, integrity watchdog & HTML dashboard
+    # ------------------------------------------------------------------
+
+    @application.post("/api/v1/governance/policy-check")
+    def policy_check_endpoint(payload: PolicyCheckRequest) -> dict[str, Any]:
+        """Evaluate a declarative JSON compliance policy against Guard posture."""
+        from crs_forge.pipeline.keyring_governance import generate_compliance_posture_report
+        from crs_forge.pipeline.policy_and_watchdog import evaluate_policy_as_code
+
+        posture = generate_compliance_posture_report(
+            trusted_public_keys=resolved_keys,
+            audit_log_path=resolved_audit_path,
+            db_path=resolved_db_path,
+            raw_scope_json=payload.raw_scope_json,
+            policy_path=None,
+        )
+        verdict = evaluate_policy_as_code(
+            policy_doc=payload.policy_doc,
+            posture=posture,
+            raw_scope_json=payload.raw_scope_json,
+        )
+        return verdict.to_dict()
+
+    @application.post("/api/v1/governance/verify-integrity")
+    def verify_integrity_endpoint(payload: VerifyIntegrityRequest) -> dict[str, Any]:
+        """Verify live file digests and Guard audit chain integrity against a baseline manifest."""
+        from crs_forge.pipeline.policy_and_watchdog import verify_integrity_baseline
+
+        res = verify_integrity_baseline(
+            baseline_doc=payload.baseline_doc,
+            allow_audit_log_growth=payload.allow_audit_log_growth,
+        )
+        return res.to_dict()
+
+    @application.get("/api/v1/governance/dashboard", response_class=HTMLResponse)
+    def get_governance_dashboard() -> HTMLResponse:
+        """Render the executive security posture and governance HTML dashboard."""
+        from crs_forge.pipeline.keyring_governance import generate_compliance_posture_report
+        from crs_forge.pipeline.policy_and_watchdog import render_executive_dashboard_html
+
+        posture = generate_compliance_posture_report(
+            trusted_public_keys=resolved_keys,
+            audit_log_path=resolved_audit_path,
+            db_path=resolved_db_path,
+            policy_path=None,
+        )
+        return HTMLResponse(content=render_executive_dashboard_html(posture))
+
+    # ------------------------------------------------------------------
+    # Phase 17 — SIEM export, airgap verification & scope renewal
+    # ------------------------------------------------------------------
+
+    @application.get("/api/v1/audit/siem")
+    def export_audit_siem_endpoint(
+        format: str = "cef",
+        since_index: int = 0,
+    ) -> dict[str, Any]:
+        """Verify the C++ Guard audit chain and export entries in CEF or ECS NDJSON format."""
+        from crs_forge.pipeline.airgap_and_siem import export_audit_to_siem
+
+        try:
+            return export_audit_to_siem(
+                audit_log_path=resolved_audit_path,
+                trusted_public_keys=resolved_keys,
+                output_format=format,
+                since_index=since_index,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @application.post("/api/v1/governance/verify-airgap")
+    def verify_airgap_endpoint(payload: VerifyAirgapRequest) -> dict[str, Any]:
+        """Offline verify an air-gapped .zip transfer bundle against SHA-256 manifest and ECDSA signatures."""
+        from crs_forge.pipeline.airgap_and_siem import verify_airgap_bundle
+
+        res = verify_airgap_bundle(bundle_zip_path=payload.bundle_zip_path)
+        return res.to_dict()
+
+    @application.post("/api/v1/governance/propose-renewal")
+    def propose_scope_renewal_endpoint(payload: ProposeScopeRenewalRequest) -> dict[str, Any]:
+        """Validate an active signed scope and generate a hardened least-privilege renewal proposal."""
+        from crs_forge.pipeline.airgap_and_siem import build_scope_renewal_proposal
+
+        try:
+            return build_scope_renewal_proposal(
+                raw_scope_json=payload.raw_scope_json,
+                trusted_public_keys=resolved_keys,
+                audit_log_path=resolved_audit_path,
+                new_scope_id=payload.new_scope_id,
+                ttl_days=payload.ttl_days,
+                eval_epoch_seconds=payload.eval_epoch_seconds,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     return application
 

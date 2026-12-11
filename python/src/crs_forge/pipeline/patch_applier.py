@@ -8,6 +8,7 @@ import json
 import re
 import shutil
 import uuid
+import zipfile
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -142,6 +143,17 @@ class PatchApplyResult:
     error: str | None = None
 
 
+@dataclass(frozen=True)
+class PatchRollbackResult:
+    rolled_back: bool
+    target_file: str
+    restored_from_backup: str
+    pre_rollback_sha256: str
+    restored_file_sha256: str
+    expected_base_sha256: str
+    error: str | None = None
+
+
 class ControlledPatchApplier:
     """Applies verified patches with pre/post SHA-256 checks, backup snapshots, and atomic rollback."""
 
@@ -180,7 +192,6 @@ class ControlledPatchApplier:
         original_text = raw_bytes.decode("utf-8")
         patched_text = apply_unified_diff_text(original_text, unified_diff)
 
-        # Syntax check for Python targets before mutating disk
         if resolved_target.suffix == ".py":
             ast.parse(patched_text, filename=str(resolved_target))
 
@@ -357,14 +368,14 @@ def verify_release_bundle_and_audit(
             backup_str = entry.get("backup_file")
             expected_base = entry.get("base_file_sha256")
             if not backup_str:
-                return False, [f"Missing backup_file for target {entry.get('target_file')}."]
-            bpath = Path(str(backup_str))
-            if not bpath.is_file():
-                return False, [f"Backup snapshot missing on disk: {bpath}"]
-            actual_backup_sha = sha256_file(bpath)
+                return False, [f"Missing backup_file in manifest for {entry.get('target_file')}."]
+            backup_path = Path(str(backup_str))
+            if not backup_path.is_file():
+                return False, [f"Backup snapshot missing on disk: {backup_path}"]
+            actual_backup_sha = sha256_file(backup_path)
             if expected_base and actual_backup_sha != expected_base:
                 return False, [
-                    f"Backup pre-image hash mismatch for {bpath}: "
+                    f"Backup pre-image hash mismatch for {backup_path}: "
                     f"expected {expected_base}, found {actual_backup_sha}"
                 ]
         checks.append(f"Verified {len(manifest)} pre-image backup snapshot(s).")
@@ -373,23 +384,41 @@ def verify_release_bundle_and_audit(
     if audit_log_path is not None:
         live_anchor = read_audit_chain_anchor(audit_log_path)
         if anchor.get("audit_log_present") and not live_anchor["audit_log_present"]:
-            return False, [f"Attested Guard audit log missing: {audit_log_path}"]
-        if anchor.get("entry_count") is not None and live_anchor["entry_count"] < int(anchor["entry_count"]):
+            return False, [f"Attested Guard audit log missing on disk: {audit_log_path}"]
+
+        attested_count = int(anchor.get("entry_count", 0))
+        live_count = int(live_anchor.get("entry_count", 0))
+        if live_count < attested_count:
             return False, [
-                f"Guard audit log truncated: attested {anchor['entry_count']} entries, "
-                f"found {live_anchor['entry_count']} in {audit_log_path}"
+                f"Guard audit log truncated: attested {attested_count} entries, "
+                f"found {live_count} in {audit_log_path}"
             ]
-        if anchor.get("tail_entry_sha256") and live_anchor["tail_entry_sha256"]:
-            # If no new entries were appended after attestation, tail hashes must match;
-            # if more entries were appended later, verify the attested line still exists in the log.
-            if int(live_anchor["entry_count"]) == int(anchor.get("entry_count", 0)):
-                if live_anchor["tail_entry_sha256"] != anchor["tail_entry_sha256"]:
+
+        attested_tail = anchor.get("tail_entry_sha256")
+        live_tail = live_anchor.get("tail_entry_sha256")
+        if attested_tail and live_tail:
+            if live_count == attested_count:
+                if live_tail != attested_tail:
                     return False, ["Guard audit log tail hash does not match attestation anchor."]
             else:
-                log_text = audit_log_path.read_text(encoding="utf-8")
-                if str(anchor["tail_entry_sha256"]) not in log_text:
-                    return False, ["Attested Guard audit chain anchor hash not found in audit log."]
-        checks.append("Verified Guard audit log chain anchor integrity.")
+                raw_lines = [
+                    ln.strip()
+                    for ln in audit_log_path.read_text(encoding="utf-8").splitlines()
+                    if ln.strip()
+                ]
+                line_hashes = {sha256_bytes(ln.encode("utf-8")) for ln in raw_lines}
+                embedded_hashes: set[str] = set()
+                for ln in raw_lines:
+                    try:
+                        obj = json.loads(ln)
+                        for k in ("entry_hash", "hash"):
+                            if obj.get(k):
+                                embedded_hashes.add(str(obj[k]))
+                    except json.JSONDecodeError:
+                        continue
+                if str(attested_tail) not in (line_hashes | embedded_hashes):
+                    return False, ["Attested Guard audit chain anchor not found in audit log."]
+        checks.append("Verified C++ Guard audit log chain anchor integrity.")
 
     return True, checks
 
@@ -398,26 +427,156 @@ def build_release_bundle(
     *,
     attestation: dict[str, Any],
     patch_bundle: dict[str, Any] | None = None,
+    sarif_report: dict[str, Any] | None = None,
     audit_log_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Assembles a self-contained JSON release verification bundle."""
-    audit_lines: list[str] = []
+    """Assembles a self-contained JSON release verification bundle with canonical digest."""
+    audit_records: list[str] = []
     if audit_log_path is not None and audit_log_path.is_file():
-        audit_lines = [
-            ln for ln in audit_log_path.read_text(encoding="utf-8").splitlines() if ln.strip()
+        audit_records = [
+            ln.strip()
+            for ln in audit_log_path.read_text(encoding="utf-8").splitlines()
+            if ln.strip()
         ]
 
-    return {
+    payload: dict[str, Any] = {
         "bundle_schema_version": "1.0.0",
         "bundle_type": "CRS_FORGE_RELEASE_BUNDLE",
         "generated_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "attestation": attestation,
         "patch_bundle": patch_bundle,
-        "guard_audit_records": audit_lines,
+        "sarif_report": sarif_report,
+        "guard_audit_records": audit_records,
     }
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    payload["bundle_sha256"] = sha256_bytes(canonical)
+    return payload
+
+
+def write_release_bundle_archive(
+    bundle: dict[str, Any],
+    *,
+    json_out: Path,
+    zip_out: Path | None = None,
+) -> None:
+    """Writes release-bundle.json and optionally packages attestation, backups, and audit log into a zip."""
+    json_out.parent.mkdir(parents=True, exist_ok=True)
+    json_out.write_text(json.dumps(bundle, indent=2), encoding="utf-8")
+
+    if zip_out is not None:
+        zip_out.parent.mkdir(parents=True, exist_ok=True)
+        attestation = bundle.get("attestation") or {}
+        with zipfile.ZipFile(zip_out, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("release-bundle.json", json.dumps(bundle, indent=2))
+            zf.writestr("release-attestation.json", json.dumps(attestation, indent=2))
+            for entry in attestation.get("patch_manifest", []):
+                bpath = Path(str(entry.get("backup_file", "")))
+                if bpath.is_file():
+                    zf.write(bpath, arcname=f"backups/{bpath.name}")
+
+
+def rollback_attested_manifest_entry(
+    *,
+    target_file: Path,
+    backup_file: Path,
+    expected_patched_sha256: str,
+    expected_base_sha256: str,
+    force: bool = False,
+) -> PatchRollbackResult:
+    """Restores a single target file from its pre-image backup after verifying SHA-256 hashes."""
+    resolved_target = target_file.resolve()
+    resolved_backup = backup_file.resolve()
+
+    if not resolved_backup.is_file():
+        raise FileNotFoundError(f"Backup snapshot not found: {resolved_backup}")
+    if not resolved_target.is_file():
+        raise FileNotFoundError(f"Target file not found: {resolved_target}")
+
+    backup_sha = sha256_file(resolved_backup)
+    if backup_sha != expected_base_sha256:
+        raise ValueError(
+            f"Backup snapshot integrity failure for {resolved_backup}: "
+            f"expected {expected_base_sha256}, found {backup_sha}."
+        )
+
+    current_disk_sha = sha256_file(resolved_target)
+    if not force and current_disk_sha != expected_patched_sha256:
+        raise ValueError(
+            f"Target file {resolved_target} modified after attestation "
+            f"(expected {expected_patched_sha256}, found {current_disk_sha}); pass force=True to override."
+        )
+
+    shutil.copy2(resolved_backup, resolved_target)
+    restored_sha = sha256_file(resolved_target)
+    if restored_sha != expected_base_sha256:
+        raise RuntimeError(
+            f"Post-rollback verification failed for {resolved_target}: "
+            f"expected {expected_base_sha256}, found {restored_sha}."
+        )
+
+    return PatchRollbackResult(
+        rolled_back=True,
+        target_file=resolved_target.as_posix(),
+        restored_from_backup=resolved_backup.as_posix(),
+        pre_rollback_sha256=current_disk_sha,
+        restored_file_sha256=restored_sha,
+        expected_base_sha256=expected_base_sha256,
+    )
+
+
+def sign_rollback_attestation(
+    *,
+    original_attestation: dict[str, Any],
+    rollback_results: list[PatchRollbackResult],
+    operator_id: str,
+    approval_reference: str,
+    approval_token: str,
+    audit_log_path: Path | None,
+    key_id: str,
+    private_key_pem: bytes,
+) -> dict[str, Any]:
+    """Signs an ECDSA_P256_SHA256 rollback attestation linking back to the original release attestation."""
+    if not rollback_results or not all(r.rolled_back for r in rollback_results):
+        raise ValueError("Cannot sign rollback attestation unless all entries rolled back cleanly.")
+
+    private_key = serialization.load_pem_private_key(private_key_pem, password=None)
+    if not isinstance(private_key, ec.EllipticCurvePrivateKey):
+        raise TypeError("Rollback signing key must be an ECDSA P-256 private key.")
+
+    unsigned: dict[str, Any] = {
+        "schema_version": "1.0.0",
+        "attestation_type": "CRS_FORGE_ROLLBACK_ATTESTATION",
+        "rollback_id": f"rbk-{uuid.uuid4().hex[:16]}",
+        "issued_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "reverted_attestation_id": original_attestation.get("attestation_id"),
+        "campaign_id": original_attestation.get("campaign_id"),
+        "scope_id": original_attestation.get("scope_id"),
+        "project_id": original_attestation.get("project_id"),
+        "trust_zone": original_attestation.get("trust_zone"),
+        "operator_id": operator_id,
+        "human_approval": {
+            "approved_by": operator_id,
+            "approval_reference": approval_reference,
+            "approval_token_sha256": sha256_bytes(approval_token.encode("utf-8")),
+            "human_confirmed": True,
+        },
+        "rollback_manifest": [asdict(r) for r in rollback_results],
+        "audit_chain_anchor": read_audit_chain_anchor(audit_log_path),
+    }
+
+    canonical = json.dumps(unsigned, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    sig_der = private_key.sign(canonical, ec.ECDSA(hashes.SHA256()))
+    signed = dict(unsigned)
+    signed["signature"] = {
+        "algorithm": "ECDSA_P256_SHA256",
+        "key_id": key_id,
+        "signature_base64": base64.b64encode(sig_der).decode("ascii"),
+    }
+    return signed
 
 
 from pydantic import BaseModel, ConfigDict
+
 
 class ApplyVerifiedPatchInput(BaseModel):
     model_config = ConfigDict(extra="allow")
@@ -429,14 +588,24 @@ class ApplyVerifiedPatchInput(BaseModel):
     campaign_id: str = "manual-apply"
 
 
+class RollbackAttestedPatchInput(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    human_confirmed: bool
+    backup_file: str
+    base_file_sha256: str
+    patched_file_sha256: str
+    target_file: str | None = None
+    force: bool = False
+
+
 def register_phase10_apply_tools(
     registry: Any,
     *,
     backup_root: Path | None = None,
 ) -> None:
+    """Registers the Guard-mediated apply_verified_patch tool on PermissionAwareToolRegistry."""
     if hasattr(registry, "_tools") and "apply_verified_patch" in registry._tools:
         return
-    """Registers the Guard-mediated apply_verified_patch tool on PermissionAwareToolRegistry."""
     applier = ControlledPatchApplier(backup_root or Path(".crs-forge/backups"))
 
     def _handle_apply_patch(validated_args: Any, ctx: Any) -> dict[str, Any]:
@@ -485,8 +654,6 @@ def register_phase10_apply_tools(
             if k in tool_fields:
                 tool_kwargs[k] = _handle_apply_patch
                 break
-        if "input_schema" in tool_fields:
-            tool_kwargs["input_schema"] = ApplyVerifiedPatchInput
         if "allowed_roles" in tool_fields:
             tool_kwargs["allowed_roles"] = frozenset({AgentRole.PATCH_ENGINEER})
         if (
@@ -502,4 +669,78 @@ def register_phase10_apply_tools(
             "apply_verified_patch",
             OperationCategory.PATCH_APPLY,
             _handle_apply_patch,
+        )
+
+
+def register_phase11_rollback_tools(registry: Any) -> None:
+    """Registers the Guard-mediated rollback_attested_patch tool on PermissionAwareToolRegistry."""
+    existing = getattr(registry, "_tools", None)
+    if isinstance(existing, dict) and "rollback_attested_patch" in existing:
+        return
+
+    def _handle_rollback(first: Any, second: Any) -> dict[str, Any]:
+        if isinstance(first, str) and isinstance(second, dict):
+            target = first
+            arguments = second
+        else:
+            arguments = first.model_dump() if hasattr(first, "model_dump") else dict(first)
+            target = str(getattr(second, "target", "") or arguments.get("target_file", ""))
+
+        if not bool(arguments.get("human_confirmed", False)):
+            raise ValueError("Human confirmation (human_confirmed=True) is required for rollback.")
+
+        res = rollback_attested_manifest_entry(
+            target_file=Path(target),
+            backup_file=Path(str(arguments["backup_file"])),
+            expected_patched_sha256=str(arguments["patched_file_sha256"]),
+            expected_base_sha256=str(arguments["base_file_sha256"]),
+            force=bool(arguments.get("force", False)),
+        )
+        return asdict(res)
+
+    register_fn: Callable[..., Any] = getattr(registry, "register_tool", None) or getattr(
+        registry, "register"
+    )
+    sig = inspect.signature(register_fn)
+    params = list(sig.parameters.values())
+
+    if len(params) == 1:
+        from crs_forge.tools import registry as registry_mod
+
+        tool_cls = getattr(registry_mod, "ToolSpec", None) or getattr(
+            registry_mod, "RegisteredTool", None
+        )
+        if tool_cls is None:
+            raise TypeError(f"Unsupported single-arg register signature: {sig}")
+        tool_fields = inspect.signature(tool_cls).parameters
+        tool_kwargs: dict[str, Any] = {}
+        for k in ("tool_name", "name"):
+            if k in tool_fields:
+                tool_kwargs[k] = "rollback_attested_patch"
+                break
+        for k in ("required_operation", "operation"):
+            if k in tool_fields:
+                tool_kwargs[k] = OperationCategory.PATCH_APPLY
+                break
+        for k in ("handler", "func", "fn", "callback"):
+            if k in tool_fields:
+                tool_kwargs[k] = _handle_rollback
+                break
+        if "input_schema" in tool_fields:
+            tool_kwargs["input_schema"] = RollbackAttestedPatchInput
+        if "allowed_roles" in tool_fields:
+            tool_kwargs["allowed_roles"] = frozenset({AgentRole.PATCH_ENGINEER})
+        if (
+            "description" in tool_fields
+            and tool_fields["description"].default is inspect.Parameter.empty
+        ):
+            tool_kwargs["description"] = (
+                "Restore an attested target file to its verified pre-image backup snapshot."
+            )
+        register_fn(tool_cls(**tool_kwargs))
+    else:
+        register_fn(
+            "rollback_attested_patch",
+            OperationCategory.PATCH_APPLY,
+            _handle_rollback,
         )
